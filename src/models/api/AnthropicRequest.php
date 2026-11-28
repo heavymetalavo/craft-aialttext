@@ -2,21 +2,33 @@
 
 namespace heavymetalavo\craftaialttext\models\api;
 
-use craft\base\Model;
+use CraftCms\Cms\Component\Component;
 
 /**
  * Anthropic Request Model
  *
  * Represents a request to the Anthropic Messages API.
  */
-class AnthropicRequest extends Model
+class AnthropicRequest extends Component
 {
     public string $model = '';
     public int $maxTokens = 1024;
 
+    private string $system = '';
     private string $prompt = '';
     private ?string $imageUrl = null;
-    private ?array $imageSource = null;
+    private array $imageSources = [];
+
+    /**
+     * Sets the system instructions for the request (task, output format, language, etc.), sent as
+     * the top-level `system` parameter, which the model weights more strongly than text in the
+     * user content — improving adherence to directives such as the output language.
+     */
+    public function setSystem(string $system): self
+    {
+        $this->system = $system;
+        return $this;
+    }
 
     public function setPrompt(string $prompt): self
     {
@@ -31,24 +43,24 @@ class AnthropicRequest extends Model
     }
 
     /**
-     * Sets the image source content for the request (e.g., base64 data and mime type)
+     * Sets the image sources for the request (e.g., base64 data and mime type), sent in order, e.g. the frames of an
+     * animated image. They're sent instead of the image URL.
      */
-    public function setImageSource(array $imageSource): self
+    public function setImageSources(array $imageSources): self
     {
-        $this->imageSource = $imageSource;
+        $this->imageSources = $imageSources;
         return $this;
     }
 
     /**
      * @inheritdoc
      */
-    public function defineRules(): array
+    public function getRules(): array
     {
-        return [
-            [['model', 'maxTokens'], 'required'],
-            ['model', 'string'],
-            ['maxTokens', 'integer'],
-        ];
+        return array_merge(parent::getRules(), [
+            'model' => ['required', 'string'],
+            'maxTokens' => ['required', 'integer'],
+        ]);
     }
 
     /**
@@ -58,15 +70,15 @@ class AnthropicRequest extends Model
     {
         $content = [];
 
-        $source = $this->imageSource;
-        if (!$source && $this->imageUrl) {
-            $source = [
+        $sources = $this->imageSources;
+        if (!$sources && $this->imageUrl) {
+            $sources = [[
                 'type' => 'url',
                 'url' => $this->imageUrl,
-            ];
+            ]];
         }
 
-        if ($source) {
+        foreach ($sources as $source) {
             $content[] = [
                 'type' => 'image',
                 'source' => $source,
@@ -80,7 +92,7 @@ class AnthropicRequest extends Model
             ];
         }
 
-        return [
+        $payload = [
             'model' => $this->model,
             'max_tokens' => $this->maxTokens,
             'messages' => [
@@ -90,5 +102,11 @@ class AnthropicRequest extends Model
                 ],
             ],
         ];
+
+        if (!empty($this->system)) {
+            $payload['system'] = $this->system;
+        }
+
+        return $payload;
     }
 }

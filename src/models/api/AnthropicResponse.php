@@ -2,22 +2,32 @@
 
 namespace heavymetalavo\craftaialttext\models\api;
 
-use Craft;
-use craft\base\Model;
-use craft\helpers\Json;
+use CraftCms\Cms\Component\Component;
+use CraftCms\Cms\Support\Json;
 use Exception;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Anthropic Response Model
  *
  * Represents a response from the Anthropic API.
  */
-class AnthropicResponse extends Model
+class AnthropicResponse extends Component
 {
     public string $outputText = '';
     public ?array $content = null;
     public ?array $error = null;
     private ?array $rawData = null;
+    private string $providerLabel = 'Anthropic';
+
+    /**
+     * Names the provider in this model's messages, which read as Anthropic's unless told otherwise.
+     */
+    public function setProviderLabel(string $label): self
+    {
+        $this->providerLabel = $label;
+        return $this;
+    }
 
     /**
      * Parse the API response and populate the model properties
@@ -33,8 +43,8 @@ class AnthropicResponse extends Model
             $this->error = null;
 
             if (isset($responseData['type']) && $responseData['type'] === 'error') {
-                $errorMessage = isset($responseData['error']['message']) 
-                    ? $responseData['error']['message'] 
+                $errorMessage = isset($responseData['error']['message'])
+                    ? $responseData['error']['message']
                     : Json::encode($responseData['error']);
                 $this->setError($errorMessage, $responseData['error'] ?? null);
                 return false;
@@ -49,14 +59,14 @@ class AnthropicResponse extends Model
                     }
                 }
             } else {
-                Craft::warning('Could not find content in Anthropic response: ' . Json::encode($responseData), __METHOD__);
-                $this->setError('Could not parse response from Anthropic API.');
+                Log::warning('Could not find content in ' . $this->providerLabel . ' response: ' . Json::encode($responseData));
+                $this->setError('Could not parse response from ' . $this->providerLabel . ' API.');
                 return false;
             }
 
             return $this->validate();
-        } catch (Exception $e) {
-            Craft::error('Failed to parse Anthropic response: ' . $e->getMessage(), __METHOD__);
+        } catch (Exception|\TypeError $e) {
+            Log::error('Failed to parse ' . $this->providerLabel . ' response: ' . $e->getMessage());
             $this->setError('Failed to parse response: ' . $e->getMessage());
             return false;
         }
@@ -84,13 +94,11 @@ class AnthropicResponse extends Model
     /**
      * @inheritdoc
      */
-    public function defineRules(): array
+    public function getRules(): array
     {
-        return [
-            ['outputText', 'string'],
-            ['content', 'safe'],
-            ['error', 'safe'],
-        ];
+        return array_merge(parent::getRules(), [
+            'outputText' => ['nullable', 'string'],
+        ]);
     }
 
     /**

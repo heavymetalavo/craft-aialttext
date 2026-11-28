@@ -2,26 +2,40 @@
 
 namespace heavymetalavo\craftaialttext\models\api;
 
-use Craft;
-use craft\base\Model;
-use craft\helpers\Json;
+use CraftCms\Cms\Component\Component;
+use CraftCms\Cms\Support\Json;
 use Exception;
+use Illuminate\Support\Facades\Log;
 
 /**
  * OpenAI Response Model
  *
- * Represents a response from the OpenAI API.
+ * Represents a response from a Responses API provider (OpenAI, a host such as Langdock or OpenRouter, or a custom endpoint).
  * This model handles the structure and validation of API responses, including the generated content and any errors.
- *
- * Represents a response from the OpenAI API.
  */
-class OpenAiResponse extends Model
+class OpenAiResponse extends Component
 {
+    /**
+     * @var int|null Set when the provider answered HTTP 429: how many seconds its `Retry-After` header said to wait, or 0
+     * if it didn't say. Null otherwise.
+     */
+    public ?int $rateLimitedFor = null;
+
     public string $outputText = '';
     public ?array $output = null;
     public ?array $content = null;
     public ?array $error = null;
     private ?array $rawData = null;
+    private string $providerLabel = 'OpenAI';
+
+    /**
+     * Names the provider in this model's messages, which read as OpenAI's unless told otherwise.
+     */
+    public function setProviderLabel(string $label): self
+    {
+        $this->providerLabel = $label;
+        return $this;
+    }
 
     /**
      * Parse the API response and populate the model properties
@@ -49,6 +63,18 @@ class OpenAiResponse extends Model
                 return false;
             }
 
+            // A reasoning model can spend its entire output budget on reasoning tokens and return
+            // no text at all. Without this the failure surfaced as the generic "Empty alt text
+            // generated for asset", which gives an admin nothing to act on.
+            if (($responseData['status'] ?? null) === 'incomplete') {
+                $reason = $responseData['incomplete_details']['reason'] ?? 'unknown';
+                $this->setError(
+                    sprintf('%s returned an incomplete response (reason: %s).', $this->providerLabel, $reason),
+                    $responseData['incomplete_details'] ?? null
+                );
+                return false;
+            }
+
             if (isset($responseData['output']) && is_array($responseData['output'])) {
                 $this->output = $responseData['output'];
 
@@ -57,29 +83,36 @@ class OpenAiResponse extends Model
                         $this->content = $outputItem['content'];
 
                         foreach ($outputItem['content'] as $contentItem) {
+                            // A refusal is a distinct outcome from an empty response, and worth
+                            // reporting as such.
+                            if (($contentItem['type'] ?? null) === 'refusal') {
+                                $this->setError($this->providerLabel . ' refused the request: ' . ($contentItem['refusal'] ?? 'no reason given'));
+                                return false;
+                            }
+
                             if (isset($contentItem['type']) && $contentItem['type'] === 'output_text' && isset($contentItem['text'])) {
-                                $this->outputText = $contentItem['text'];
+                                $this->outputText = trim($contentItem['text']);
                                 break 2;
                             }
                         }
                     }
                 }
             } elseif (isset($responseData['output_text'])) {
-                $this->outputText = $responseData['output_text'];
+                $this->outputText = trim($responseData['output_text']);
             } elseif (isset($responseData['choices'][0]['message']['content'])) {
-                $this->outputText = $responseData['choices'][0]['message']['content'];
+                $this->outputText = trim($responseData['choices'][0]['message']['content']);
                 $this->content = [
                     ['type' => 'output_text', 'text' => $this->outputText],
                 ];
             } else {
-                Craft::warning('Could not find output_text in response: ' . Json::encode($responseData), __METHOD__);
-                $this->setError('Could not parse response from OpenAI API.');
+                Log::warning('Could not find output_text in response: ' . Json::encode($responseData));
+                $this->setError('Could not parse response from ' . $this->providerLabel . ' API.');
                 return false;
             }
 
             return $this->validate();
-        } catch (Exception $e) {
-            Craft::error('Failed to parse OpenAI response: ' . $e->getMessage(), __METHOD__);
+        } catch (Exception|\TypeError $e) {
+            Log::error('Failed to parse ' . $this->providerLabel . ' response: ' . $e->getMessage());
             $this->setError('Failed to parse response: ' . $e->getMessage());
             return false;
         }
@@ -114,14 +147,11 @@ class OpenAiResponse extends Model
      *
      * @return array The validation rules
      */
-    public function defineRules(): array
+    public function getRules(): array
     {
-        return [
-            ['outputText', 'string'],
-            ['output', 'safe'],
-            ['content', 'safe'],
-            ['error', 'safe'],
-        ];
+        return array_merge(parent::getRules(), [
+            'outputText' => ['nullable', 'string'],
+        ]);
     }
 
     /**

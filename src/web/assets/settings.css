@@ -1,0 +1,26 @@
+#ai-alt-text-quick-start {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition: grid-template-rows 0.3s ease, opacity 0.3s ease;
+}
+
+#ai-alt-text-quick-start.is-open {
+    grid-template-rows: 1fr;
+    opacity: 1;
+}
+
+#ai-alt-text-quick-start > div {
+    min-height: 0;
+    overflow: hidden;
+}
+
+#ai-alt-text-quick-start > div > :is(ol, p) {
+    margin-block-start: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #ai-alt-text-quick-start {
+        transition: none;
+    }
+}
