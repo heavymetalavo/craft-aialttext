@@ -5,7 +5,7 @@ namespace heavymetalavo\craftaialttext\jobs;
 use CraftCms\Cms\Asset\Elements\Asset;
 use CraftCms\Cms\Asset\Enums\FileKind;
 use CraftCms\Cms\Queue\BatchedJob;
-use CraftCms\Cms\Support\Facades\Sites;
+use CraftCms\Cms\Support\Facades\{Sites, Volumes};
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\services\AiAltTextService;
 use Illuminate\Contracts\Database\Query\Builder;
@@ -30,12 +30,19 @@ class GenerateAiAltTextForAssets extends BatchedJob
      * @param bool $allSites Whether this job is one of a run across every site, so sites that share an
      * asset's alt text with an earlier site skip it.
      */
+    public ?int $volumeId = null;
+    public ?string $path = null;
+
     public function __construct(
         public int $siteId = 0,
         public bool $includeExisting = false,
         public bool $allSites = false,
+        ?int $volumeId = null,
+        ?string $path = null,
     ) {
         parent::__construct();
+        $this->volumeId = $volumeId;
+        $this->path = $path;
     }
 
     /**
@@ -62,10 +69,24 @@ class GenerateAiAltTextForAssets extends BatchedJob
         // Not filtered on hasAlt(false): batches are read by offset, and the per-asset jobs queued
         // by one batch run before the next batch does, so a shrinking result set would skip assets.
         // Assets that already have alt text are skipped in processItem() instead.
-        return Asset::find()
+        $query = Asset::find()
             ->kind(FileKind::Image->value)
             ->siteId($this->siteId)
             ->orderBy(['elements.id' => SORT_ASC]);
+
+        $service = app(AiAltTextService::class);
+        if ($this->volumeId !== null) {
+            $volume = Volumes::getVolumeById($this->volumeId);
+            if ($volume === null) {
+                return $query->id([]);
+            }
+
+            $service->withinScope($query, $volume, $this->path);
+        }
+
+        // Keep the offset-paged result stable if the exclusion settings change mid-run.
+        // createBulkJob() checks the current exclusions for every item.
+        return $query;
     }
 
     /**
@@ -100,6 +121,10 @@ class GenerateAiAltTextForAssets extends BatchedJob
         if (Sites::getAllSites()->count() > 1) {
             $site = Sites::getSiteById($this->siteId);
             $description .= $site ? " ({$site->name})" : '';
+        }
+
+        if ($this->volumeId !== null && ($volume = Volumes::getVolumeById($this->volumeId))) {
+            $description .= ' — ' . $volume->handle . ($this->path !== null ? '/' . $this->path : '');
         }
 
         return $description;

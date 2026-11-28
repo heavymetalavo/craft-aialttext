@@ -5,7 +5,7 @@ namespace heavymetalavo\craftaialttext\Commands;
 use CraftCms\Cms\Asset\Elements\Asset;
 use CraftCms\Cms\Asset\Enums\FileKind;
 use CraftCms\Cms\Console\CraftCommand;
-use CraftCms\Cms\Support\Facades\Sites;
+use CraftCms\Cms\Support\Facades\{Plugins, Sites};
 use heavymetalavo\craftaialttext\services\AiAltTextService;
 use Illuminate\Console\Command;
 
@@ -26,16 +26,24 @@ class GenerateSingle extends Command
 
     public function handle(AiAltTextService $service): int
     {
-        $assetId = (int)$this->argument('assetId');
+        if (!Plugins::isPluginEnabled('ai-alt-text')) {
+            $this->error('AI Alt Text is disabled or uninstalled.');
+            return self::FAILURE;
+        }
 
-        // Resolve the site before looking for the asset, so a bad --site-id reports itself rather
-        // than surfacing as "asset not found" and sending you looking at the wrong thing.
-        if ($this->option('site-id')) {
-            $siteId = (int)$this->option('site-id');
+        $positiveInteger = ['options' => ['min_range' => 1]];
+        $assetId = filter_var($this->argument('assetId'), FILTER_VALIDATE_INT, $positiveInteger);
+        if ($assetId === false) {
+            $this->error('Asset ID must be a positive integer.');
+            return self::INVALID;
+        }
 
-            if (!Sites::getSiteById($siteId)) {
-                $this->error("Invalid site ID: {$siteId}");
-                return self::FAILURE;
+        $siteIdOption = $this->option('site-id');
+        if ($siteIdOption !== null || $this->input->hasParameterOption('--site-id', true)) {
+            $siteId = filter_var($siteIdOption, FILTER_VALIDATE_INT, $positiveInteger);
+            if ($siteId === false || !Sites::getSiteById($siteId)) {
+                $this->error('Invalid site ID.');
+                return self::INVALID;
             }
         } else {
             $siteId = Sites::getCurrentSite()->id;
@@ -57,6 +65,11 @@ class GenerateSingle extends Command
         $this->line("Processing: {$asset->filename} (ID: {$asset->id})");
 
         try {
+            if (($reason = $service->exclusionReason($asset)) !== null) {
+                $this->warn("Alt text was skipped for {$asset->filename}: $reason.");
+                return self::SUCCESS;
+            }
+
             if (!$service->createJob($asset, true, $siteId)) {
                 $this->error("Nothing was generated: the asset is already queued, is not an image, or is an SVG while SVG processing is off or Craft's image driver can't read SVGs");
                 return self::FAILURE;

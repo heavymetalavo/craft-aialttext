@@ -7,7 +7,6 @@ use CraftCms\Cms\Support\Env;
 use Exception;
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\models\Settings;
-use Illuminate\Container\Attributes\Singleton;
 
 /**
  * Langdock OpenAI API Service
@@ -15,7 +14,6 @@ use Illuminate\Container\Attributes\Singleton;
  * Langdock serves OpenAI's Responses API on its own host, with a region (always eu) in the URL. Authentication is
  * a Bearer token, and it doesn't store responses, so `store` is left out.
  */
-#[Singleton]
 class LangdockOpenAiService extends ResponsesApiService
 {
     protected string $providerLabel = 'Langdock';

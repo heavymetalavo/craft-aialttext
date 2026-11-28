@@ -10,11 +10,17 @@ use Illuminate\Support\Facades\Log;
 /**
  * OpenAI Response Model
  *
- * Represents a response from a Responses API provider (OpenAI, or a host such as Langdock or OpenRouter).
+ * Represents a response from a Responses API provider (OpenAI, a host such as Langdock or OpenRouter, or a custom endpoint).
  * This model handles the structure and validation of API responses, including the generated content and any errors.
  */
 class OpenAiResponse extends Component
 {
+    /**
+     * @var int|null Set when the provider answered HTTP 429: how many seconds its `Retry-After` header said to wait, or 0
+     * if it didn't say. Null otherwise.
+     */
+    public ?int $rateLimitedFor = null;
+
     public string $outputText = '';
     public ?array $output = null;
     public ?array $content = null;
@@ -32,7 +38,10 @@ class OpenAiResponse extends Component
     }
 
     /**
-     * Parse the API response and populate the model properties.
+     * Parse the API response and populate the model properties
+     *
+     * @param string $responseBody The raw response body from the API
+     * @return bool True if parsing was successful, false otherwise
      */
     public function parseResponse(string $responseBody): bool
     {
@@ -102,13 +111,19 @@ class OpenAiResponse extends Component
             }
 
             return $this->validate();
-        } catch (Exception $e) {
+        } catch (Exception|\TypeError $e) {
             Log::error('Failed to parse ' . $this->providerLabel . ' response: ' . $e->getMessage());
             $this->setError('Failed to parse response: ' . $e->getMessage());
             return false;
         }
     }
 
+    /**
+     * Set an error message on the response
+     *
+     * @param string $message The error message
+     * @param array|null $details Additional error details
+     */
     public function setError(string $message, ?array $details = null): void
     {
         $this->error = [
@@ -117,13 +132,20 @@ class OpenAiResponse extends Component
         ];
     }
 
+    /**
+     * Get the raw response data
+     *
+     * @return array|null The raw response data
+     */
     public function getRawData(): ?array
     {
         return $this->rawData;
     }
 
     /**
-     * @inheritdoc
+     * Defines the validation rules for the response model.
+     *
+     * @return array The validation rules
      */
     public function getRules(): array
     {
@@ -132,16 +154,31 @@ class OpenAiResponse extends Component
         ]);
     }
 
+    /**
+     * Checks if the response contains an error.
+     *
+     * @return bool True if there is an error, false otherwise
+     */
     public function hasError(): bool
     {
         return $this->error !== null;
     }
 
+    /**
+     * Gets the error message from the response.
+     *
+     * @return string The error message, or an empty string if there is no error
+     */
     public function getErrorMessage(): string
     {
         return $this->error['message'] ?? '';
     }
 
+    /**
+     * Gets the generated text from the response.
+     *
+     * @return string The generated text
+     */
     public function getText(): string
     {
         return $this->outputText;

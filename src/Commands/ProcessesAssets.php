@@ -3,7 +3,8 @@
 namespace heavymetalavo\craftaialttext\Commands;
 
 use CraftCms\Cms\Asset\Elements\Asset;
-use CraftCms\Cms\Support\Facades\Sites;
+use CraftCms\Cms\Element\Queries\AssetQuery;
+use CraftCms\Cms\Support\Facades\{Plugins, Sites, Volumes};
 use Exception;
 use heavymetalavo\craftaialttext\services\AiAltTextService;
 
@@ -18,8 +19,13 @@ trait ProcessesAssets
      * @param AiAltTextService $service
      * @param bool $includeWithAltText When true, also re-queues assets that already have alt text
      */
-    protected function processAssets(AiAltTextService $service, bool $includeWithAltText): int
+    protected function processAssets(AiAltTextService $service, bool $includeWithAltText, ?array $onlyAssetIds = null): int
     {
+        if (!Plugins::isPluginEnabled('ai-alt-text')) {
+            $this->error('AI Alt Text is disabled or uninstalled.');
+            return self::FAILURE;
+        }
+
         // Refuse up front rather than queueing jobs that would each fail with the same error
         $configurationError = $service->getConfigurationError();
 
@@ -28,7 +34,14 @@ trait ProcessesAssets
             return self::FAILURE;
         }
 
-        $siteId = $this->option('site-id');
+        $siteIdOption = $this->option('site-id');
+        $siteRequested = $siteIdOption !== null || $this->input->hasParameterOption('--site-id', true);
+        $siteId = $siteRequested ? filter_var($siteIdOption, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : null;
+
+        if ($siteId === false) {
+            $this->error('Site ID must be a positive integer.');
+            return self::INVALID;
+        }
         $batchSize = (int)($this->option('batch-size') ?? 500);
 
         if ($batchSize < 1) {
@@ -38,8 +51,8 @@ trait ProcessesAssets
 
         // getAllSites() returns a collection keyed by site ID, so the resulting array has no
         // index 0 — filter the single-site case instead of indexing into it.
-        $sites = $siteId
-            ? array_filter([Sites::getSiteById((int)$siteId)])
+        $sites = $siteId !== null
+            ? array_filter([Sites::getSiteById($siteId)])
             : Sites::getAllSites()->all();
 
         if (empty($sites)) {
@@ -47,26 +60,46 @@ trait ProcessesAssets
             return self::FAILURE;
         }
 
+        $volumeHandle = $this->hasOption('volume') ? $this->option('volume') : null;
+        $path = $this->hasOption('path') ? $this->option('path') : null;
+        $volume = $volumeHandle !== null ? Volumes::getVolumeByHandle($volumeHandle) : null;
+        if (($volumeHandle !== null || $this->input->hasParameterOption('--volume', true)) && $volume === null) {
+            $this->error("Invalid volume handle: $volumeHandle");
+            return self::INVALID;
+        }
+        if ($path !== null || $this->input->hasParameterOption('--path', true)) {
+            $error = $volume ? $service->scopePathError($path ?? '') : '--path needs --volume.';
+            if ($error !== null) {
+                $this->error($error);
+                return self::INVALID;
+            }
+        }
+
+        $queryForSite = function(int $siteId) use ($service, $onlyAssetIds, $volume, $path, $includeWithAltText): AssetQuery {
+            $query = Asset::find()->kind('image')->id($onlyAssetIds)->siteId($siteId);
+
+            if ($volume) {
+                $service->withinScope($query, $volume, $path);
+            }
+
+            if (!$includeWithAltText) {
+                $query->hasAlt(false);
+            }
+
+            return $query;
+        };
+
         $totalCount = 0;
         $queuedCount = 0;
         $copiedCount = 0;
+        $excludedCount = 0;
+        $failedCount = 0;
 
         try {
             $this->line('Counting assets to process...');
 
             foreach ($sites as $site) {
-                $query = Asset::find()
-                    ->kind('image')
-                    ->siteId($site->id);
-
-                if (!$includeWithAltText) {
-                    // hasAlt() reads the per-site alt value (falling back to the asset's own
-                    // alt). A raw `alt` condition would hit the site-agnostic assets.alt column
-                    // and silently skip assets that lack alt text for this particular site.
-                    $query->hasAlt(false);
-                }
-
-                $count = $query->count();
+                $count = $queryForSite($site->id)->count();
                 $totalCount += $count;
 
                 if ($this->output->isVerbose()) {
@@ -102,18 +135,11 @@ trait ProcessesAssets
                 $lastId = 0;
 
                 while (true) {
-                    $query = Asset::find()
-                        ->kind('image')
-                        ->siteId($site->id)
+                    $assetIds = $queryForSite($site->id)
                         ->orderBy(['elements.id' => SORT_ASC])
                         ->where('elements.id', '>', $lastId)
-                        ->limit($batchSize);
-
-                    if (!$includeWithAltText) {
-                        $query->hasAlt(false);
-                    }
-
-                    $assetIds = $query->ids();
+                        ->limit($batchSize)
+                        ->ids();
 
                     if (empty($assetIds)) {
                         break;
@@ -154,11 +180,14 @@ trait ProcessesAssets
                                 $queuedCount++;
                             } elseif ($result === 'copied') {
                                 $copiedCount++;
+                            } elseif ($result === 'excluded') {
+                                $excludedCount++;
                             }
 
                             if ($this->output->isVerbose()) {
                                 $this->line(match ($result) {
                                     'queued' => "Queued: {$asset->filename} (ID: {$asset->id})",
+                                    'excluded' => "Excluded: {$asset->filename} (ID: {$asset->id}) by the Excluded assets settings",
                                     'copied' => "Copied: {$asset->filename} (ID: {$asset->id}) alt text from a site that shares it",
                                     default => "Skipped: {$asset->filename} (ID: {$asset->id}) is already queued, handled by an earlier site that shares its alt text, or not eligible",
                                 });
@@ -167,6 +196,7 @@ trait ProcessesAssets
                             unset($asset);
 
                         } catch (Exception $e) {
+                            $failedCount++;
                             $this->error("Error processing asset {$assetId}: {$e->getMessage()}");
                         }
 
@@ -198,8 +228,17 @@ trait ProcessesAssets
                 $this->info("Copied existing alt text to {$copiedCount} assets from sites that share it.");
             }
 
+            if ($excludedCount > 0) {
+                $this->comment("Skipped {$excludedCount} assets excluded by the Excluded assets settings.");
+            }
+
             $this->comment('Monitor progress with: php artisan queue:monitor');
             $this->comment('Run the queue with: php artisan queue:work');
+
+            if ($failedCount > 0) {
+                $this->error("Failed to process {$failedCount} assets.");
+                return self::FAILURE;
+            }
 
             return self::SUCCESS;
 

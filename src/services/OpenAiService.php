@@ -5,7 +5,6 @@ namespace heavymetalavo\craftaialttext\services;
 use CraftCms\Cms\Support\Env;
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\models\Settings;
-use Illuminate\Container\Attributes\Singleton;
 
 /**
  * OpenAI API Service
@@ -13,7 +12,6 @@ use Illuminate\Container\Attributes\Singleton;
  * Alt text through OpenAI's own Responses API, with the OpenAI settings. Everything else (building the request,
  * sending it, reading the response) is in ResponsesApiService.
  */
-#[Singleton]
 class OpenAiService extends ResponsesApiService
 {
     protected string $baseUrl = 'https://api.openai.com/v1';
@@ -39,8 +37,6 @@ class OpenAiService extends ResponsesApiService
      */
     protected function imageDetailLevel(): string
     {
-        // ?: not ?? - Env::parse() returns '' for an empty setting, never null, so ?? never fired
-        // and an empty detail value was sent straight to the API.
         return Env::parse(AiAltText::settings()->openAiImageInputDetailLevel) ?: 'low';
     }
 

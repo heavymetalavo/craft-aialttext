@@ -5,7 +5,7 @@ namespace heavymetalavo\craftaialttext\listeners;
 use CraftCms\Cms\Asset\Elements\Asset;
 use CraftCms\Cms\Asset\Enums\FileKind;
 use CraftCms\Cms\Cp\RequestedSite;
-use CraftCms\Cms\Element\Events\ElementLifecycleSaved;
+use CraftCms\Cms\Element\Events\ElementLifecyclePropagated;
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\services\AiAltTextService;
 
@@ -18,7 +18,7 @@ class QueueAltTextForNewAsset
         private AiAltTextService $service,
     ) {}
 
-    public function handle(ElementLifecycleSaved $event): void
+    public function handle(ElementLifecyclePropagated $event): void
     {
         $asset = $event->element;
 

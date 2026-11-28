@@ -12,17 +12,12 @@ use CraftCms\Cms\Component\Component;
 class AnthropicRequest extends Component
 {
     public string $model = '';
-    /**
-     * @var int Ceiling on the *reply* only - it does not bound the image or other input tokens,
-     * which is where most of a vision request's cost sits. Alt text needs a fraction of this;
-     * the headroom is for models that also spend the budget on thinking tokens.
-     */
     public int $maxTokens = 1024;
 
     private string $system = '';
     private string $prompt = '';
     private ?string $imageUrl = null;
-    private ?array $imageSource = null;
+    private array $imageSources = [];
 
     /**
      * Sets the system instructions for the request (task, output format, language, etc.), sent as
@@ -48,11 +43,12 @@ class AnthropicRequest extends Component
     }
 
     /**
-     * Sets the image source content for the request (e.g., base64 data and mime type)
+     * Sets the image sources for the request (e.g., base64 data and mime type), sent in order, e.g. the frames of an
+     * animated image. They're sent instead of the image URL.
      */
-    public function setImageSource(array $imageSource): self
+    public function setImageSources(array $imageSources): self
     {
-        $this->imageSource = $imageSource;
+        $this->imageSources = $imageSources;
         return $this;
     }
 
@@ -68,21 +64,21 @@ class AnthropicRequest extends Component
     }
 
     /**
-     * Build the JSON payload for the Anthropic Messages API.
+     * @inheritdoc
      */
     public function toArray(array $fields = [], array $expand = [], $recursive = true): array
     {
         $content = [];
 
-        $source = $this->imageSource;
-        if (!$source && $this->imageUrl) {
-            $source = [
+        $sources = $this->imageSources;
+        if (!$sources && $this->imageUrl) {
+            $sources = [[
                 'type' => 'url',
                 'url' => $this->imageUrl,
-            ];
+            ]];
         }
 
-        if ($source) {
+        foreach ($sources as $source) {
             $content[] = [
                 'type' => 'image',
                 'source' => $source,

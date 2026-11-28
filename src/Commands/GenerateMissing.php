@@ -19,6 +19,8 @@ class GenerateMissing extends Command
     protected $signature = 'ai-alt-text:missing
         {--site-id= : Specific site ID to process (defaults to all sites)}
         {--batch-size=500 : Number of asset IDs to load per batch}
+        {--volume= : Only process assets in this volume handle}
+        {--path= : Match files or folders within the volume}
         {--force : Skip confirmation prompt even for large asset counts}';
 
     protected $description = 'Generate AI alt text for assets without existing alt text';

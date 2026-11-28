@@ -3,6 +3,7 @@
 namespace heavymetalavo\craftaialttext\models\api;
 
 use CraftCms\Cms\Component\Component;
+use CraftCms\Cms\Support\Json;
 
 /**
  * OpenAI Request Model
@@ -15,7 +16,8 @@ class OpenAiRequest extends Component
 
     private string $instructions = '';
     private string $prompt = '';
-    private string $imageUrl = '';
+    /** @var string[] */
+    private array $imageUrls = [];
     private string $detail = 'low';
     private string $reasoningEffort = 'low';
 
@@ -47,9 +49,14 @@ class OpenAiRequest extends Component
         return $this;
     }
 
-    public function setImageUrl(string $imageUrl): self
+    /**
+     * Sets the images, as URLs or base64 data URLs, sent in order after the prompt, e.g. the frames of an animated image.
+     *
+     * @param string[] $imageUrls
+     */
+    public function setImageUrls(array $imageUrls): self
     {
-        $this->imageUrl = $imageUrl;
+        $this->imageUrls = $imageUrls;
         return $this;
     }
 
@@ -66,18 +73,12 @@ class OpenAiRequest extends Component
     {
         return array_merge(parent::getRules(), [
             'model' => ['required', 'string'],
+            'detail' => [\Illuminate\Validation\Rule::in(['low', 'high', 'original', 'auto'])],
         ]);
     }
 
-    public function validateDetail(): void
-    {
-        if (!in_array($this->detail, ['low', 'high', 'original', 'auto'])) {
-            $this->errors()->add('detail', 'Detail must be one of: low, high, original, auto');
-        }
-    }
-
     /**
-     * Build the JSON payload for the OpenAI Responses API.
+     * @inheritdoc
      */
     public function toArray(array $fields = [], array $expand = [], $recursive = true): array
     {
@@ -90,13 +91,14 @@ class OpenAiRequest extends Component
             ];
         }
 
-        if (!empty($this->imageUrl)) {
+        foreach ($this->imageUrls as $imageUrl) {
             $content[] = [
                 'type' => 'input_image',
-                'image_url' => $this->imageUrl,
+                'image_url' => $imageUrl,
                 'detail' => $this->detail,
             ];
         }
+
 
         $payload = [
             'model' => $this->model,

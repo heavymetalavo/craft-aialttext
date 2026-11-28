@@ -19,16 +19,21 @@ class GenerateAll extends Command
     protected $signature = 'ai-alt-text:all
         {--site-id= : Specific site ID to process (defaults to all sites)}
         {--batch-size=500 : Number of asset IDs to load per batch}
+        {--volume= : Only process assets in this volume handle}
+        {--path= : Match files or folders within the volume}
         {--force : Skip confirmation prompt}';
 
     protected $description = 'Generate AI alt text for ALL image assets (including those that already have alt text)';
 
     public function handle(AiAltTextService $service): int
     {
-        $this->warn('This will regenerate alt text for ALL image assets...');
+        $scope = $this->option('volume');
+        $this->warn($scope
+            ? "This will regenerate alt text for the selected images in $scope."
+            : 'This will regenerate alt text for ALL image assets...');
 
         if (!$this->option('force')) {
-            if (!$this->confirm('This will regenerate alt text for ALL assets, including those that already have it. Continue?')) {
+            if (!$this->confirm('This will regenerate alt text for matching assets, including those that already have it. Continue?')) {
                 $this->line('Operation cancelled.');
                 return self::SUCCESS;
             }

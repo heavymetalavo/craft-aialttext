@@ -18,17 +18,17 @@ class RestoreFailedJobDescription
     {
         $payload = $event->job->payload();
         $uuid = $payload['uuid'] ?? null;
-        if (!$uuid) {
+        if (!$uuid || ($payload['displayName'] ?? null) !== GenerateAiAltTextJob::class) {
             return;
         }
 
         $commandData = $payload['data']['command'] ?? '';
-        if (empty($commandData)) {
+        if (!is_string($commandData) || !str_starts_with($commandData, 'O:')) {
             return;
         }
 
         try {
-            $job = unserialize($commandData);
+            $job = unserialize($commandData, ['allowed_classes' => [GenerateAiAltTextJob::class]]);
         } catch (Throwable) {
             return;
         }

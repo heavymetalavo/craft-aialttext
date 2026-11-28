@@ -5,6 +5,8 @@ namespace heavymetalavo\craftaialttext\jobs;
 use CraftCms\Cms\Asset\Elements\Asset;
 use CraftCms\Cms\Element\Queries\Exceptions\ElementNotFoundException;
 use CraftCms\Cms\Queue\Job;
+use heavymetalavo\craftaialttext\AiAltText;
+use heavymetalavo\craftaialttext\errors\RateLimitException;
 use heavymetalavo\craftaialttext\services\AiAltTextService;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Support\Facades\Log;
@@ -21,12 +23,15 @@ class GenerateAiAltText extends Job
      */
     public array $sharedSiteIds = [];
 
+    public int $rateLimitRetries = 0;
+
     public function __construct(
         public int $assetId,
         public int $siteId,
         array $sharedSiteIds = [],
         public ?string $description = null,
     ) {
+        parent::__construct();
         $this->sharedSiteIds = $sharedSiteIds;
     }
 
@@ -35,11 +40,11 @@ class GenerateAiAltText extends Job
      */
     public function middleware(): array
     {
-        return [new WithoutOverlapping("{$this->assetId}-{$this->siteId}")];
+        return [...parent::middleware(), new WithoutOverlapping("{$this->assetId}-{$this->siteId}")];
     }
 
     /**
-     * Errors are not caught so the job is marked as failed and can be retried.
+     * Rate-limited jobs are dispatched again with a delay. Other errors fail the job.
      *
      * @throws ElementNotFoundException
      * @throws Throwable
@@ -53,10 +58,42 @@ class GenerateAiAltText extends Job
             throw new ElementNotFoundException("Asset not found: $this->assetId");
         }
 
-        // Generates the alt text and saves the asset, or throws
-        $altText = $service->generateAltText($asset, $this->siteId, $this->sharedSiteIds);
+        if (($reason = $service->exclusionReason($asset)) !== null) {
+            Log::info("Skipping alt text generation for asset $this->assetId: $reason");
+            return;
+        }
+
+        $maxRetries = AiAltText::settings()->maxRateLimitRetries;
+
+        if ($maxRetries > 0 && ($wait = $service->rateLimitWait()) > 0) {
+            $this->requeue($wait, $this->rateLimitRetries);
+            return;
+        }
+
+        try {
+            $altText = $service->generateAltText($asset, $this->siteId, $this->sharedSiteIds);
+        } catch (Throwable $e) {
+            $rateLimit = RateLimitException::find($e);
+            if ($rateLimit === null || $this->rateLimitRetries >= $maxRetries) {
+                throw $e;
+            }
+
+            $delay = min($rateLimit->retryAfter ?? 30 * 2 ** min(7, $this->rateLimitRetries), 3600);
+            $service->pauseForRateLimit($delay);
+            $retry = $this->rateLimitRetries + 1;
+            Log::warning("Rate limited generating alt text for asset $this->assetId, trying again in {$delay}s (retry $retry of $maxRetries): " . $e->getMessage());
+            $this->requeue($delay, $retry);
+            return;
+        }
 
         Log::info("Successfully generated alt text for asset $this->assetId: " . $altText);
+    }
+
+    private function requeue(int $delay, int $rateLimitRetries): void
+    {
+        $job = new self($this->assetId, $this->siteId, $this->sharedSiteIds, $this->description);
+        $job->rateLimitRetries = $rateLimitRetries;
+        dispatch($job->delay($delay));
     }
 
     protected function defaultDescription(): string

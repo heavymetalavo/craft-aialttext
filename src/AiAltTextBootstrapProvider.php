@@ -2,41 +2,54 @@
 
 namespace heavymetalavo\craftaialttext;
 
+use CraftCms\Cms\Cp\CommandPalette\ActionRegistry;
 use CraftCms\Cms\Route\Routes;
 use CraftCms\Cms\View\TemplateMode;
 use CraftCms\Cms\View\TemplateRoots;
-use heavymetalavo\craftaialttext\Commands\{GenerateAll, GenerateMissing, GenerateSingle, GenerateStats};
+use heavymetalavo\craftaialttext\Commands\{GenerateAll, GenerateMissing, GenerateSingle, GenerateSome, GenerateStats};
+use heavymetalavo\craftaialttext\models\Settings;
+use heavymetalavo\craftaialttext\services\CommandPaletteActions;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 
 /**
  * Registers the parts of the plugin that have to be in place before Craft loads plugins.
  *
- * Craft loads plugins from an `app->booting` callback, but `Plugins::loadPlugins()` returns
- * early when `Cms::isInstalled()` is false — which it is that early in the request, because the
- * database isn't reachable yet. It also returns without marking plugins as loaded, so they get
- * loaded lazily later instead. By then two things have already happened:
+ * Registers the plugin's console commands, CP template root, and action routes early.
+ * Craft also registers them when it loads the enabled plugin. The action controller
+ * checks that the plugin is enabled because the early routes are always registered.
  *
- *  - ViewServiceProvider has passed the CP template roots to Laravel's view factory, which it
- *    does once, straight after the service providers boot.
- *  - The Artisan application has been created, so the `Artisan::starting` callback that plugin
- *    console commands rely on never fires.
- *
- * This provider is discovered and registered by Laravel in the normal way, which is early enough
- * for both. It is deliberately NOT the plugin class: Craft throws if the plugin class itself is
- * declared as a Laravel service provider.
+ * Laravel discovers this provider through Composer, separately from Craft's plugin class.
  */
 class AiAltTextBootstrapProvider extends ServiceProvider
 {
     private const HANDLE = 'ai-alt-text';
 
-    public function boot(TemplateRoots $templateRoots): void
+    public function register(): void
+    {
+        // Merge the Craft 5 and Laravel-root config locations into Craft 6's plugin config.
+        // Craft loads these overrides into the settings model and preserves project config on save.
+        $legacy = config('ai-alt-text', []);
+        $current = config('craft.ai-alt-text', []);
+        $environment = $this->app->environment();
+        $overrides = array_replace($legacy, $legacy['*'] ?? [], $legacy[$environment] ?? [], $current);
+
+        if (isset($overrides['langdockModelFamily'])) {
+            $overrides['langdockModelAuthor'] ??= $overrides['langdockModelFamily'];
+            unset($overrides['langdockModelFamily']);
+        }
+
+        config(['craft.ai-alt-text' => array_intersect_key($overrides, get_class_vars(Settings::class))]);
+    }
+
+    public function boot(TemplateRoots $templateRoots, ActionRegistry $actions): void
     {
         $this->registerCpTemplateRoot($templateRoots);
 
         if ($this->app->runningInConsole()) {
             $this->commands([
                 GenerateSingle::class,
+                GenerateSome::class,
                 GenerateMissing::class,
                 GenerateAll::class,
                 GenerateStats::class,
@@ -44,6 +57,7 @@ class AiAltTextBootstrapProvider extends ServiceProvider
         }
 
         $this->registerActionRoutes();
+        $actions->register(self::HANDLE, fn ($user, CommandPaletteActions $provider) => $provider->items($user));
     }
 
     /**
@@ -62,12 +76,8 @@ class AiAltTextBootstrapProvider extends ServiceProvider
     /**
      * Registers routes/actions.php under Craft's action-trigger prefixes.
      *
-     * Mirrors what Craft's HasRoutes concern does, for the same reason the template root is
-     * registered here: the concern never runs, so without this the plugin has no routes at all
-     * and both the bulk actions and the single-asset action return 405.
-     *
-     * The `web` middleware is included so the session is started, and with it the authenticated
-     * user. Both prefixes get the CP middleware, because the actions are only called from the CP.
+     * These fallback routes need a session, an authenticated user and CP permission.
+     * The controller enforces the same permissions on routes registered by Craft.
      */
     private function registerActionRoutes(): void
     {
@@ -89,7 +99,7 @@ class AiAltTextBootstrapProvider extends ServiceProvider
         ]);
 
         foreach ($prefixes as $prefix) {
-            Route::middleware(['web', 'craft', 'craft.cp'])
+            Route::middleware(['web', 'craft', 'craft.cp', 'auth', 'can:accessCp'])
                 ->prefix($prefix)
                 ->group($path);
         }

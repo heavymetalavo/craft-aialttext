@@ -5,6 +5,7 @@ namespace heavymetalavo\craftaialttext\Commands;
 use CraftCms\Cms\Asset\Elements\Asset;
 use CraftCms\Cms\Console\CraftCommand;
 use CraftCms\Cms\Support\Facades\Sites;
+use heavymetalavo\craftaialttext\services\AiAltTextService;
 use Illuminate\Console\Command;
 
 /**
@@ -21,16 +22,23 @@ class GenerateStats extends Command
 
     protected $description = 'Show asset alt text coverage statistics';
 
-    public function handle(): int
+    public function handle(AiAltTextService $service): int
     {
         $this->info('Asset Alt Text Statistics');
         $this->comment("Image assets only. Videos, PDFs and audio are excluded. Formats the provider can't yet process are still counted.");
 
-        $siteId = $this->option('site-id');
+        $siteIdOption = $this->option('site-id');
+        $siteRequested = $siteIdOption !== null || $this->input->hasParameterOption('--site-id', true);
+        $siteId = $siteRequested ? filter_var($siteIdOption, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : null;
+
+        if ($siteId === false) {
+            $this->error('Site ID must be a positive integer.');
+            return self::INVALID;
+        }
         // getAllSites() returns a collection keyed by site ID, so the resulting array has no
         // index 0 — filter the single-site case instead of indexing into it.
-        $sites = $siteId
-            ? array_filter([Sites::getSiteById((int)$siteId)])
+        $sites = $siteId !== null
+            ? array_filter([Sites::getSiteById($siteId)])
             : Sites::getAllSites()->all();
 
         if (empty($sites)) {
@@ -39,24 +47,22 @@ class GenerateStats extends Command
         }
 
         $totalAssets = 0;
+        $totalExcluded = 0;
+        $totalExcludedWithAlt = 0;
         $totalWithAlt = 0;
         $totalWithoutAlt = 0;
         $siteStats = [];
 
         foreach ($sites as $site) {
-            $siteTotal = Asset::find()
-                ->kind('image')
-                ->siteId($site->id)
-                ->count();
+            $query = $service->withoutExcluded(Asset::find()->kind('image')->siteId($site->id));
+            $siteTotal = $query->count();
 
             // hasAlt() reads the per-site alt value (falling back to the asset's own alt), so
             // these counts match the utility's; a raw `alt` condition would hit the
             // site-agnostic assets.alt column and report the same figure for every site.
-            $siteWithAlt = Asset::find()
-                ->kind('image')
-                ->siteId($site->id)
-                ->hasAlt(true)
-                ->count();
+            $siteWithAlt = (clone $query)->hasAlt(true)->count();
+            $siteExcluded = $service->countExcluded($site->id);
+            $siteExcludedWithAlt = $service->countExcluded($site->id, null, true);
 
             $siteWithoutAlt = $siteTotal - $siteWithAlt;
 
@@ -64,13 +70,16 @@ class GenerateStats extends Command
             // does in the utility
             $siteStats[] = [
                 'name' => $site->name,
-                'total' => $siteTotal,
-                'with' => $siteWithAlt,
+                'total' => $siteTotal + $siteExcluded,
+                'with' => $siteWithAlt + $siteExcludedWithAlt,
                 'without' => $siteWithoutAlt,
+                'excluded' => $siteExcluded,
                 'coverage' => $siteTotal > 0 ? ($siteWithAlt / $siteTotal * 100) : 0,
             ];
 
             $totalAssets += $siteTotal;
+            $totalExcluded += $siteExcluded;
+            $totalExcludedWithAlt += $siteExcludedWithAlt;
             $totalWithAlt += $siteWithAlt;
             $totalWithoutAlt += $siteWithoutAlt;
         }
@@ -82,9 +91,10 @@ class GenerateStats extends Command
             $totalCoverage = $totalAssets > 0 ? ($totalWithAlt / $totalAssets * 100) : 0;
             $rows[] = [
                 '<options=bold>All sites</>',
-                $totalAssets,
-                $totalWithAlt,
+                $totalAssets + $totalExcluded,
+                $totalWithAlt + $totalExcludedWithAlt,
                 $totalWithoutAlt,
+                $totalExcluded,
                 $this->coverageCell($totalCoverage),
             ];
         }
@@ -95,18 +105,19 @@ class GenerateStats extends Command
                 $stats['total'],
                 $stats['with'],
                 $stats['without'],
+                $stats['excluded'],
                 $this->coverageCell($stats['coverage']),
             ];
         }
 
         $this->table(
-            ['Site', 'Image assets', 'With alt', 'Missing', 'Coverage'],
+            ['Site', 'Image assets', 'With alt', 'Missing', 'Excluded', 'Coverage'],
             $rows
         );
 
         if ($totalWithoutAlt > 0) {
             $this->comment("Run 'php artisan ai-alt-text:missing' to generate alt text for {$totalWithoutAlt} assets without alt text");
-        } else {
+        } elseif ($totalAssets > 0) {
             $this->info('All assets have alt text! 🎉');
         }
 

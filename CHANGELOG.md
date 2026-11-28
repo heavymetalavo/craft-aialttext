@@ -2,7 +2,34 @@
 
 ## Unreleased
 
-> {warning} This release requires Craft 6.0.0-beta.1 or later. Update Craft first.
+> {warning} This release requires Craft 6.0.0-beta.2 or later and PHP 8.5.
+
+> {tip} Animated GIFs and WebPs are now sent as 3 frames by default, so each costs roughly 3 times as much as before. Set **Animation frames** to 1 to keep sending only the first frame.
+
+> {tip} Queued jobs that hit a provider's rate limit are now put back in the queue and retried, rather than failing. Set **Max rate limit retries** to 0 to keep the old behaviour.
+
+- Added two Craft 6 command palette shortcuts. Open the bulk utility to review coverage and choose a scope, or generate alt text for the image and site open in the asset editor. The asset shortcut asks before replacing existing alt text.
+- Added Google as an AI provider, for Gemini models with an API key from Google AI Studio. See [AI providers](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/providers.md#google).
+- Added Hugging Face as an AI provider, for open-weight vision models through its Inference Providers router, with model suggestions and a choice of inference provider. See [AI providers](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/providers.md#hugging-face).
+- Added a **Custom endpoint** provider, for a gateway or provider that takes OpenAI's Responses API, Anthropic's Messages API, the Chat Completions API or Google's Interactions API at a base URL you set. See [AI providers](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/providers.md#custom-endpoints).
+- Added the **Excluded volumes** and **Excluded paths** settings, to stop alt text being generated for a volume, a folder or matching files, e.g. staff photos. See [Settings](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/settings.md).
+- Added bulk generation for one volume, or a folder or files in it, from the bulk actions utility and with the `--volume` and `--path` options of the `ai-alt-text:missing` and `ai-alt-text:all` commands. See [Console commands](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/console-commands.md).
+- Added the **Animation frames** setting, which sends several frames of an animated GIF or WebP so the alt text can describe the animation. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/images.md).
+- Added model suggestions, with prices, to the **OpenRouter Model** setting.
+- Added an **OpenRouter Routing** setting, to run the model on OpenRouter's fastest or cheapest provider. See [AI providers](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/providers.md#openrouter).
+- Added the `ai-alt-text:some` console command, which queues alt text generation for the asset IDs you list. See [Console commands](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/console-commands.md).
+- Added an **Always send images as base64** setting, for sites the AI provider can't download images from, such as a local development site. Images are already sent as base64 when the provider can't download them, but this setting skips the failed first request to the URL.
+- Added a warning to each settings field that `config/craft/ai-alt-text.php` sets, and `src/config.php`, listing every setting to copy into it. See [Settings](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/settings.md#-config-file).
+- Added a check of the **Prompt** setting's variables when the settings are saved, so a misspelt one, such as `{asset.filenmae}`, is reported straight away.
+- Added a **Reset to default** button under the **Prompt** setting.
+- Changed queued jobs that hit a provider's rate limit to wait and be retried, up to the new **Max rate limit retries** setting, so a bulk run slows to the rate the account allows rather than failing.
+- Changed SVG, AVIF, HEIC and HEIF images to be converted to WebP rather than PNG, so requests are much smaller.
+- Changed animated WebPs to be sent like animated GIFs.
+- Changed the bulk actions utility to show each site's alt text as a bar of images with alt text, missing it and excluded, and the `stats` console command to have an **Excluded** column.
+- Changed generation to stop with "No model is configured for the … provider" when the provider's model setting is empty.
+- Fixed the **Anthropic Image Detail Level** having no effect on large images, which were sent at about the same size at every level. At `low`, a large image now uses about 85% fewer image tokens.
+- Fixed SVGs failing with "no decode delegate for this image format" on servers whose ImageMagick can't read SVGs. They're now skipped, with a warning on the settings page.
+- Fixed the **Anthropic Image Detail Level** being ignored when it's set to an environment variable.
 
 > {warning} [OpenAI is retiring](https://developers.openai.com/api/docs/deprecations#2026-06-11-gpt-5-and-o3-model-deprecations) the model behind `gpt-5-nano` (`gpt-5-nano-2025-08-07`) on December 11, 2026, after which requests using it will fail. If your **OpenAI Model** setting is `gpt-5-nano`, switch to `gpt-6-luna`, OpenAI's recommended replacement, before then. Luna doesn't accept the `minimal` reasoning effort, so also change **OpenAI Reasoning Effort** to `low`.
 
@@ -14,11 +41,10 @@
 - Added [Langdock](https://langdock.com/) as an AI provider, using either its Anthropic-compatible or OpenAI-compatible API. Configure the API key, model author and model in the plugin settings, plus the image detail level and reasoning effort for the OpenAI-compatible API. A **Langdock Model Family** setting saved by the plugin's 5.2.0 release on Craft 5 is migrated to **Langdock Model Author**.
 - Added a control panel warning for admins when no AI provider or API key is configured.
 - Added a check that skips an asset already waiting in the queue for the same site, so it isn't queued, and generated, twice.
-- Changed the plugin to require Craft 6.0.0-beta.1 or later. Craft 6 alpha.16 removed the event the plugin registered its utility template with, alpha.20 changed how plugins provide their settings, so the settings page is now built with Craft 6's control panel UI, and beta.1 renamed that UI's classes and stopped loading jQuery in the control panel, so the asset menu's **Generate AI Alt Text** item now posts its request through Craft's own action menu.
+- Changed the plugin to require Craft 6.0.0-beta.2 or later. Craft 6 alpha.16 removed the event the plugin registered its utility template with, alpha.20 changed how plugins provide their settings, so the settings page is now built with Craft 6's control panel UI, and beta.1 renamed that UI's classes and stopped loading jQuery in the control panel, so the asset menu's **Generate AI Alt Text** item now posts its request through Craft's own action menu.
 - Changed generated alt text to be saved to the sites that share it under the volume's **Alternative Text Translation Method**, so it's generated once for them, in the language of the site it's generated for. For example, two French sites on a volume set to Translate for each language now make one API request instead of two, and get the same alt text. On a volume set to Translate for each site group, every site in a site group gets the same alt text, whatever its language. On a Not translatable volume, every site gets the same alt text, as Craft gives them all one value.
 - Changed generating missing alt text to copy it between sites that share it, when one has alt text and another doesn't, e.g. after the volume's **Alternative Text Translation Method** was changed. For example, if two French sites share alt text and only one of them has some, it's copied to the other. Generating new alt text instead would save the new value to both.
 - Changed SVGs to get alt text whenever the **Process SVGs** setting is on and Craft uses its Imagick image driver. They were also skipped when Craft's `transformSvgs` setting was off, which no longer matters now that the plugin renders SVGs itself (for better support of gradient fallbacks, transparency and private volumes). With other image drivers they're skipped, with a warning on the settings page.
-- Changed animated GIFs to be sent to the AI provider as their first frame, rendered by the plugin and sent as base64, rather than as a URL to Craft's JPG transform.
 - Changed OpenAI Provider requests to send `store: false`, so OpenAI no longer keeps each request and its image for 30 days, which is its default for the Responses API.
 - Changed the OpenAI, Langdock (OpenAI-compatible API) and OpenRouter services to share a base class, which holds the Responses API request, response and error handling. Sets foundations to support new providers which run on [the Open Responses open-source specification](https://www.openresponses.org/) (e.g. Hugging Face).
 - Changed the plugin icon to a new design, an eye with the braille letter ⠞ "t", for text, in its iris, in the same style as the AI Hreflang Detector plugin's icon.

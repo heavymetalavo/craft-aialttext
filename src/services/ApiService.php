@@ -3,6 +3,7 @@
 namespace heavymetalavo\craftaialttext\services;
 
 use CraftCms\Cms\Asset\Elements\Asset;
+use CraftCms\Cms\Image\Images as ImagesService;
 use CraftCms\Cms\Image\ImageTransformHelper;
 use CraftCms\Cms\Image\Raster;
 use CraftCms\Cms\Support\Env;
@@ -37,7 +38,7 @@ abstract class ApiService
         'image/png',
         'image/jpeg',
         'image/webp',
-        'image/gif',
+        'image/gif'
     ];
 
     /**
@@ -53,9 +54,14 @@ abstract class ApiService
     protected const TRANSPARENCY_NOTE = 'The image has a transparent background, filled with %s here so you can see what is drawn.';
 
     /**
-     * @var int Default request timeout in seconds. Ample for a single image, but a reasoning model
-     * at higher effort can legitimately take longer, so it's overridable via
-     * `config('ai-alt-text.timeout')`.
+     * @var string Added to the trigger when several frames of an animated image are sent, see getFramesBase64(). %d is
+     * how many.
+     */
+    protected const FRAMES_NOTE = 'These %d frames show one animation in chronological order. Write one alt text for the whole animation. Describe the visible change from the first frame to the last, and avoid inferring movement or events the frames do not show.';
+
+    /**
+     * @var int Default request timeout in seconds, used unless the project sets its own `timeout`
+     * in config/guzzle.php.
      */
     public const DEFAULT_TIMEOUT = 30;
 
@@ -82,11 +88,10 @@ abstract class ApiService
 
     public function __construct()
     {
-        $this->client = new Client([
+        $this->client = new Client(array_replace([
             'timeout' => (int) config('ai-alt-text.timeout', self::DEFAULT_TIMEOUT),
-        ]);
+        ], config('guzzle', [])));
     }
-
     /**
      * Logs, at debug level, where a request is going and what it carries. Base64 image data is cut short so the
      * model, instructions, detail and reasoning stay readable, and the images' type, size and weight are given
@@ -105,12 +110,18 @@ abstract class ApiService
     }
 
     /**
-     * Logs, at debug level, the status, time and body of a response. The body is trimmed because OpenRouter pads a
-     * slow response with leading whitespace (a keep-alive while the model works), which would fill the log with blank lines.
+     * Logs the status, time and body at debug level. Some providers echo the input image in the response.
      */
     protected function logResponse(string $url, int $status, string $body, float $seconds): void
     {
-        Log::debug(sprintf('%s response from %s: HTTP %d in %.3fs: %s', $this->providerLabel, $url, $status, $seconds, trim($body)));
+        if (!config('app.debug')) {
+            return;
+        }
+
+        $images = [];
+        $data = json_decode($body, true);
+        $message = is_array($data) ? Json::encode($this->trimBase64ForLog($data, $images)) : trim($body);
+        Log::debug(sprintf('%s response from %s: HTTP %d in %.3fs: %s', $this->providerLabel, $url, $status, $seconds, $message));
     }
 
     /**
@@ -119,11 +130,12 @@ abstract class ApiService
      *
      * @param string[] $images
      */
-    private function trimBase64ForLog(mixed $value, array &$images): mixed
+    private function trimBase64ForLog(mixed $value, array &$images, bool $imageData = false): mixed
     {
         if (is_array($value)) {
+            $hasImageData = in_array($value['type'] ?? null, ['image', 'base64'], true);
             foreach ($value as $key => $item) {
-                $value[$key] = $this->trimBase64ForLog($item, $images);
+                $value[$key] = $this->trimBase64ForLog($item, $images, $hasImageData && $key === 'data');
             }
 
             return $value;
@@ -137,7 +149,7 @@ abstract class ApiService
         $base64 = null;
         if (preg_match('#^(data:[\w/+.-]+;base64,)(.+)$#s', $value, $matches)) {
             [, $prefix, $base64] = $matches;
-        } elseif (strlen($value) > 5000 && preg_match('#^[A-Za-z0-9+/=\s]+$#', $value)) {
+        } elseif (($imageData || strlen($value) > 5000) && preg_match('#^[A-Za-z0-9+/=\s]+$#', $value)) {
             $base64 = $value;
         }
 
@@ -158,13 +170,17 @@ abstract class ApiService
     }
 
     /**
-     * The text sent with the image: GENERATE_TRIGGER, and TRANSPARENCY_NOTE if the image's transparent areas were filled,
-     * e.g. `Generate the alt text for this image now. The image has a transparent background, filled with white here so
-     * you can see what is drawn.`
+     * The text sent with the image: GENERATE_TRIGGER, FRAMES_NOTE if several frames of an animated image are sent, and
+     * TRANSPARENCY_NOTE if the image's transparent areas were filled, e.g. `Generate the alt text for this image now.
+     * The image has a transparent background, filled with white here so you can see what is drawn.`
+     *
+     * @param int $frames How many images are sent
      */
-    protected function generateTrigger(): string
+    protected function generateTrigger(int $frames = 1): string
     {
-        return self::GENERATE_TRIGGER . ($this->transparencyFill !== null ? ' ' . sprintf(self::TRANSPARENCY_NOTE, $this->transparencyFill) : '');
+        return self::GENERATE_TRIGGER
+            . ($frames > 1 ? ' ' . sprintf(self::FRAMES_NOTE, $frames) : '')
+            . ($this->transparencyFill !== null ? ' ' . sprintf(self::TRANSPARENCY_NOTE, $this->transparencyFill) : '');
     }
 
     /**
@@ -187,7 +203,7 @@ abstract class ApiService
      * @todo Consider making $siteId a required `int` and dropping the null branch below — in
      *       practice $siteId is never null (every caller resolves a concrete site). Doing it
      *       cleanly means tightening ?int → int across the call chain (the abstract
-     *       generateAltText(), ResponsesApiService & AnthropicService generateAltText()/sendRequest(),
+     *       generateAltText(), ResponsesApiService & MessagesApiService generateAltText()/sendRequest(),
      *       and AiAltTextService::generateAltText()), with the one genuine guard at the queue job,
      *       whose siteId payload is legitimately nullable (`$this->siteId ?? $asset->siteId`).
      * @throws Exception If an explicitly requested site no longer exists, or a prompt variable can't be resolved.
@@ -196,9 +212,9 @@ abstract class ApiService
     {
         $promptTemplate = Env::parse(AiAltText::settings()->prompt);
 
-        $prompt = preg_replace_callback('/{asset\.(.*?)}/', function ($matches) use ($asset) {
-            return $this->resolvePromptVariable($asset, $matches[1], $matches[0]);
-        }, $promptTemplate);
+        if (!is_string($promptTemplate) || trim($promptTemplate) === '') {
+            throw new Exception(AiAltText::t('The Prompt setting must resolve to non-empty text.'));
+        }
 
         // A null $siteId means "no particular site requested" — use the asset's own site. But an
         // explicit $siteId that no longer resolves (e.g. a queued job running after the site was
@@ -207,14 +223,13 @@ abstract class ApiService
         if ($site === null) {
             throw new Exception("Cannot generate alt text for {$asset->filename}: site (ID: {$siteId}) could not be found.");
         }
-        $prompt = preg_replace_callback('/{site\.(.*?)}/', function ($matches) use ($site) {
-            if ($matches[1] === 'languageName') {
+        return preg_replace_callback('/{(asset|site)\.(.*?)}/', function ($matches) use ($asset, $site) {
+            [, $source, $property] = $matches;
+            if ($source === 'site' && $property === 'languageName') {
                 return $site->getLocale()->getDisplayName(app()->getLocale());
             }
-            return $this->resolvePromptVariable($site, $matches[1], $matches[0]);
-        }, $prompt);
-
-        return $prompt;
+            return $this->resolvePromptVariable($source === 'asset' ? $asset : $site, $property, $matches[0]);
+        }, $promptTemplate);
     }
 
     /**
@@ -297,17 +312,22 @@ abstract class ApiService
     }
 
     /**
-     * Validates if the asset is an accepted image format.
+     * Validates if the asset is an accepted image format natively.
      *
      * SVGs are only checked against the Process SVGs setting and Craft's image driver (see canProcessSvgs()). The plugin
      * renders them itself (see getSvgBase64()), not through Craft's transforms, so Craft's `transformSvgs` setting
      * doesn't apply.
      *
-     * @throws Exception If the asset format is fundamentally unsupported
+     * @param Asset $asset The asset to validate
+     * @throws Exception If the asset format is invalid or fundamentally unsupported
      */
     protected function validateImageSupport(Asset $asset): bool
     {
         $mimeType = $asset->getMimeType();
+
+        if ($mimeType === null) {
+            throw new Exception("Cannot determine the image format of {$asset->filename}.");
+        }
 
         if ($mimeType === 'image/svg+xml' && !app(AiAltTextService::class)->canProcessSvgs()) {
             Log::info("Skipping SVG asset (processSvgs off, or Craft's image driver can't read SVGs): $asset->filename");
@@ -328,11 +348,50 @@ abstract class ApiService
     }
 
     /**
+     * Checks if an asset is an animated GIF or WebP.
+     *
+     * @param Asset $asset The asset to check
+     * @return bool Whether it's animated
+     */
+    protected function isAnimated(Asset $asset): bool
+    {
+        return $this->isAnimatedGif($asset) || $this->isAnimatedWebp($asset);
+    }
+
+    /**
+     * Checks if a WebP asset is animated: an extended WebP, which starts with a VP8X chunk, with its animation flag set.
+     * Its frames follow in ANIM and ANMF chunks.
+     *
+     * @param Asset $asset The asset to check
+     * @return bool Whether the WebP is animated
+     */
+    protected function isAnimatedWebp(Asset $asset): bool
+    {
+        if ($asset->getMimeType() !== 'image/webp') {
+            return false;
+        }
+
+        $stream = $asset->getStream();
+
+        try {
+            // "RIFF", the file size, "WEBP", then the first chunk's name, its size and the VP8X flags byte
+            $header = stream_get_contents($stream, 21);
+        } finally {
+            fclose($stream);
+        }
+
+        return is_string($header) && strlen($header) === 21 && substr($header, 12, 4) === 'VP8X' && (ord($header[20]) & 0x02) !== 0;
+    }
+
+    /**
      * Checks if a GIF asset contains multiple frames (animated).
      *
      * Only the first GIF_FRAME_SCAN_BYTES of the file are read, a small piece at a time. If that
      * isn't enough to decide, the GIF is reported as animated: converting a static GIF to a JPG is
      * harmless, but sending an animated one on unconverted would be rejected by the provider.
+     *
+     * @param Asset $asset The asset to check
+     * @return bool Whether the GIF is animated
      */
     protected function isAnimatedGif(Asset $asset): bool
     {
@@ -385,7 +444,10 @@ abstract class ApiService
     }
 
     /**
-     * Checks if a specific MIME type is supported by AI Vision providers.
+     * Checks if a specific MIME type is supported by AI Vision bounds limit mappings
+     *
+     * @param string $mimeType
+     * @return bool
      */
     protected function isAcceptedMimeType(string $mimeType): bool
     {
@@ -393,62 +455,78 @@ abstract class ApiService
     }
 
     /**
-     * Checks if the asset format requires conversion to a natively supported format.
+     * The format SVG, AVIF, HEIC and HEIF images are converted to before they're sent: WebP if Craft's image driver can
+     * write it, as every provider accepts it and it's usually much smaller than PNG, otherwise PNG. Both keep fine detail
+     * that a JPG would blur, such as text in a logo. Craft saves WebP at its image quality setting, or lossless when its
+     * `optimizeImageFilesize` setting is off.
+     *
+     * @return string `webp` or `png`
+     */
+    protected function convertedFormat(): string
+    {
+        return Images::getSupportsWebP() ? 'webp' : 'png';
+    }
+
+    /**
+     * Checks if the asset format requires conversion to a natively supported format (JPEG/WebP/PNG).
+     *
+     * @param Asset $asset The asset to check
+     * @return bool
      */
     protected function needsFormatConversion(Asset $asset): bool
     {
         return !$this->isAcceptedMimeType($asset->getMimeType());
     }
 
-    /**
-     * The URL of the asset with the transform applied, or of the original file without one. Craft 6 beta.1 no longer
-     * keeps a transform on the asset, and passing one to getUrl() is deprecated, so it's applied here with transform().
-     */
     protected function getTransformedUrl(Asset $asset, array $transformParams): ?string
     {
         return $transformParams ? $asset->transform($transformParams)->url : $asset->getUrl();
     }
 
     /**
-     * Downloads the asset's (possibly transformed) URL via Guzzle and returns its base64 encoded string.
-     * Falls back to the original asset file contents if the URL cannot be fetched.
-     *
-     * @throws Exception If the URL is unavailable and the source format is not natively supported
+     * Returns the image bytes from the requested transform or source as base64.
      */
     protected function getAssetBase64String(Asset $asset, array $transformParams = []): string
     {
-        $imageUrl = $this->getTransformedUrl($asset, $transformParams);
+        $skipUrl = AiAltText::settings()->sendImagesAsBase64;
+        $expectedMimeType = $asset->getMimeType($transformParams ?: null);
 
-        if (!empty($imageUrl)) {
-            $imageUrl = $this->resolveAssetUrl($asset, $imageUrl);
-            try {
+        try {
+            $imageUrl = $skipUrl ? null : $this->getTransformedUrl($asset, $transformParams);
+            if ($imageUrl !== null && $imageUrl !== '') {
+                $imageUrl = $this->resolveAssetUrl($asset, $imageUrl);
                 $response = $this->client->get($imageUrl);
                 if ($response->getStatusCode() === 200) {
-                    return base64_encode((string)$response->getBody());
+                    $binary = (string)$response->getBody();
+                    $mimeType = @getimagesizefromstring($binary)['mime'] ?? null;
+                    if ($mimeType !== null && $mimeType === $expectedMimeType) {
+                        return base64_encode($binary);
+                    }
+                    Log::warning("Downloaded bytes for {$asset->filename} do not match the expected image format.");
                 }
-            } catch (Exception|GuzzleException $e) {
-                Log::warning('Failed to download image URL for Base64 conversion: ' . $e->getMessage());
             }
+        } catch (Exception|GuzzleException $e) {
+            Log::warning('Failed to download image URL for Base64 conversion: ' . $e->getMessage());
         }
 
         // The transform URL was unavailable or wouldn't download, so work out what the source
         // actually is: getMimeType() without a transform reports the original file's type.
         $originalMimeType = $asset->getMimeType();
-        $needsConversion = !$this->isAcceptedMimeType($originalMimeType);
+        $needsConversion = $originalMimeType !== $expectedMimeType || !$this->isAcceptedMimeType($originalMimeType);
 
-        // Anything needing conversion (AVIF/HEIC→PNG, WEBP→JPG) can't fall back to the source
+        // Anything needing conversion (AVIF/HEIC→WebP, WebP→JPG) can't fall back to the source
         // bytes: getContents() returns the original format, which the provider rejects even when a
         // transform MIME type is claimed. Generate the transform locally instead. This used to be
         // SVG-only, which left AVIF and HEIC failing outright wherever the transform URL isn't
         // fetchable — including any install whose volume URLs aren't reachable from the app itself.
         // SVGs no longer reach here, as getSvgBase64() renders them.
-        if ($needsConversion && !empty($transformParams)) {
+        if ($transformParams) {
             try {
                 $imageTransform = ImageTransformHelper::normalizeTransform($transformParams);
                 if ($imageTransform) {
                     $tempPath = ImageTransformHelper::generateTransform($asset, $imageTransform);
                     $binary = file_get_contents($tempPath);
-                    @unlink($tempPath);
+                    File::delete($tempPath);
                     if ($binary !== false && $binary !== '') {
                         Log::debug("Generated local transform for {$asset->filename} (source: $originalMimeType)");
                         return base64_encode($binary);
@@ -460,33 +538,84 @@ abstract class ApiService
         }
 
         if ($needsConversion) {
-            throw new Exception("Cannot generate alt text for {$asset->filename}: its format \"$originalMimeType\" needs converting before the AI provider will accept it, the transform URL was unavailable, and generating the transform locally failed. Check the volume URL is reachable from the site, and that the image driver supports this format.");
+            throw new Exception("Cannot generate alt text for {$asset->filename}: the image needs converting from \"$originalMimeType\" to \"$expectedMimeType\", but the transform URL was unavailable and generating the transform locally failed. Check the volume URL is reachable from the site, and that the image driver supports this format.");
         }
 
-        Log::warning("Falling back to the source file contents of {$asset->filename} for base64 encoding: the (transformed) image URL was unavailable or could not be downloaded, and its source MIME type \"$originalMimeType\" is natively supported by the AI provider.");
+        if ($transformParams) {
+            Log::warning("Using the original {$asset->filename} because its transform was unavailable.");
+        }
 
         return base64_encode($asset->getContents());
     }
 
     /**
-     * Renders the first frame of an animated GIF as a JPG, scaled to fit $transformParams and with any transparent areas
-     * filled by flattenTransparency(), and returns it base64 encoded.
+     * Renders frames of an animated GIF or WebP as JPGs, each scaled to fit $transformParams and with any transparent
+     * areas filled by flattenTransparency(), and returns them base64 encoded, in order.
      *
-     * Craft 5's own JPG transform of an animated GIF stacked its frames on the Imagick driver, leaving the last one
-     * showing, so the first frame is rendered here instead, which also keeps the frame sent the same on every driver.
+     * The Animation frames setting says how many: the first frame only, or that many evenly spaced from the first to the
+     * last, or every frame if the animation has fewer. Craft's own JPG transform of an animated image stacks its frames on the Imagick driver, leaving the last
+     * one showing, so the frames are rendered here instead. GD only reads the first frame, so it's the only one sent
+     * there.
      *
-     * @param Asset $asset The animated GIF
+     * @param Asset $asset The animated GIF or WebP
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
+     * @return string[] The base64 encoded JPGs
+     */
+    protected function getFramesBase64(Asset $asset, array $transformParams): array
+    {
+        $images = app(ImagesService::class);
+        $count = AiAltText::settings()->animationFrames;
+
+        /** @var Raster $image */
+        $image = $images->loadImage(ImageTransformHelper::getLocalImageSource($asset));
+        $animation = $image->getInterventionImage();
+        $total = count($animation);
+
+        if ($count < 2 || $total < 2) {
+            $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+            $this->flattenTransparency($image);
+
+            return [$this->getJpgBase64($image, $asset)];
+        }
+
+        // Intervention coalesces partial frames on decode. Keep the animation intact while extracting each frame.
+        $frames = [];
+
+        foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
+            // Craft's images can only be loaded from a file
+            $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . '.png');
+            try {
+                (clone $animation)->removeAnimation($index)->save($path);
+                $frame = $images->loadImage($path);
+                $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+                // The first fill found is used for every frame, so the message sent names the fill all of them have
+                $this->flattenTransparency($frame, $this->transparencyFill);
+                $frames[] = $this->getJpgBase64($frame, $asset);
+            } finally {
+                File::delete($path);
+            }
+        }
+
+        return $frames;
+    }
+
+    /**
+     * Saves an image as a JPG and returns it base64 encoded.
+     *
+     * @param Raster $image The image
+     * @param Asset $asset The asset it was rendered from, which names the temporary file
      * @return string The base64 encoded JPG
      */
-    protected function getFirstFrameBase64(Asset $asset, array $transformParams): string
+    private function getJpgBase64(Raster $image, Asset $asset): string
     {
-        /** @var Raster $image */
-        $image = Images::loadImage(ImageTransformHelper::getLocalImageSource($asset));
-        $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-        $this->flattenTransparency($image);
+        $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . '.jpg');
+        $image->saveAs($path);
 
-        return $this->saveAsBase64($image, $asset, 'jpg');
+        try {
+            return base64_encode(file_get_contents($path));
+        } finally {
+            File::delete($path);
+        }
     }
 
     /**
@@ -497,9 +626,9 @@ abstract class ApiService
      * stores: often the colour of what's drawn, so a black line on transparent comes out as a solid black square, but
      * it can be anything, even a hidden image that would then be described. Others, such as Claude, see white, which
      * hides white artwork. Filling the transparent areas ourselves means every model sees the same, chosen background.
-     * Animated GIFs and SVGs are flattened by getFirstFrameBase64() and getSvgBase64() instead.
+     * Animated GIFs and WebPs, and SVGs, are flattened by getFramesBase64() and getSvgBase64() instead.
      *
-     * @param Asset $asset The image, checked before a transform is set on it
+     * @param Asset $asset The source image
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
      * @return string|null The base64 encoded JPG, or null if the image has no transparency
      */
@@ -517,15 +646,14 @@ abstract class ApiService
             return null;
         }
 
-        // An animated WebP would have its frames stacked, leaving the last one showing, so only its first frame is
-        // kept, as for GIFs
+        // Only the first frame is kept if there are several, as saving a JPG would flatten them into one
         $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
 
         if (!$this->flattenTransparency($image)) {
             return null;
         }
 
-        return $this->saveAsBase64($image, $asset, 'jpg');
+        return $this->getJpgBase64($image, $asset);
     }
 
     /**
@@ -533,9 +661,10 @@ abstract class ApiService
      * doesn't disappear. Models don't reliably see transparency, see getFlattenedBase64().
      *
      * @param Raster $image The image
+     * @param string|null $fill 'white' or 'grey' to use that fill, rather than choosing one from the image
      * @return bool Whether the image had any transparency
      */
-    protected function flattenTransparency(Raster $image): bool
+    protected function flattenTransparency(Raster $image, ?string $fill = null): bool
     {
         $intervention = $image->getInterventionImage();
 
@@ -566,31 +695,32 @@ abstract class ApiService
         }
 
         // Grey shows light content better than white does once it's lighter than 75%
-        [$background, $this->transparencyFill] = $opacity > 0 && $lightness / $opacity > 0.75 ? ['808080', 'grey'] : ['ffffff', 'white'];
-        $intervention->fillTransparentAreas($background);
+        $this->transparencyFill = $fill ?? ($opacity > 0 && $lightness / $opacity > 0.75 ? 'grey' : 'white');
+        $intervention->fillTransparentAreas($this->transparencyFill === 'grey' ? '808080' : 'ffffff');
 
         return true;
     }
 
     /**
-     * Renders an SVG as a PNG, its transparent areas filled by flattenTransparency(), and returns it base64 encoded.
+     * Renders an SVG as a WebP, or a PNG where Craft's image driver can't write WebP (see convertedFormat()), its
+     * transparent areas filled by flattenTransparency(), and returns it base64 encoded.
      *
-     * Craft rasterizes SVGs by reading them into Imagick from a string, which ImageMagick often renders with its own
-     * built-in SVG renderer, and that renderer draws gradients as solid black. So the SVG is rendered here, with its
-     * gradients flattened first where ImageMagick can't draw them, see canRenderSvgGradients() and flattenSvgGradients().
-     * Craft's rasterizing also draws SVGs onto white, which hides white artwork, so here they're drawn onto transparent
-     * and filled by flattenTransparency(). Rendering it here also works for SVGs on volumes without public URLs, whose
-     * transforms Craft can't hand over.
+     * Craft loads SVGs into Imagick from a string, which ImageMagick often renders with its own built-in SVG renderer,
+     * and that renderer draws gradients as solid black. So the SVG is rendered here, with its gradients flattened first
+     * where ImageMagick can't draw them, see canRenderSvgGradients() and flattenSvgGradients(). Craft also draws SVGs
+     * onto white, which hides white artwork, so here they're drawn onto transparent and filled by flattenTransparency().
+     * Rendering it here also works for SVGs on volumes without public URLs, whose transforms Craft can't hand over.
      *
      * @param Asset $asset The SVG
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
-     * @return string The base64 encoded PNG
+     * @return string The base64 encoded WebP or PNG
      */
     protected function getSvgBase64(Asset $asset, array $transformParams): string
     {
+        $images = app(ImagesService::class);
         $svg = $asset->getContents();
 
-        // Only Imagick reaches here, as SVGs are skipped on other drivers, see canProcessSvgs()
+        // Only Imagick reaches here, as SVGs are skipped on GD, see canProcessSvgs()
         if (!$this->canRenderSvgGradients()) {
             $svg = $this->flattenSvgGradients($svg);
         }
@@ -599,6 +729,7 @@ abstract class ApiService
         // files, deleted at the end
         $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false));
         File::writeToFile("$path.svg", $svg);
+        $format = $this->convertedFormat();
 
         try {
             // Rendered at the provider's size limit if the SVG is larger, otherwise at 1000px, as Craft's transforms do
@@ -609,33 +740,18 @@ abstract class ApiService
             // artwork, and saved as png32, a PNG that keeps the transparency for flattenTransparency() to fill.
             $imagick = new Imagick();
             $imagick->setBackgroundColor(new ImagickPixel('transparent'));
-            $imagick->readImageBlob(Images::loadImage("$path.svg")->scaleToFit($size, $size)->getSvgString());
+            $imagick->readImageBlob($images->loadImage("$path.svg")->scaleToFit($size, $size)->getSvgString());
             $imagick->writeImage("png32:$path.png");
+            $image = $images->loadImage("$path.png");
 
-            /** @var Raster $image */
-            $image = Images::loadImage("$path.png");
             $this->flattenTransparency($image);
-            $image->saveAs("$path.png");
+            $image->saveAs("$path.converted.$format");
 
-            return base64_encode(file_get_contents("$path.png"));
+            return base64_encode(file_get_contents("$path.converted.$format"));
         } finally {
-            File::delete(["$path.svg", "$path.png"]);
-        }
-    }
-
-    /**
-     * Saves a rendered image to a uniquely named temp file in the given format and returns it base64 encoded, deleting
-     * the file afterwards.
-     */
-    private function saveAsBase64(Raster $image, Asset $asset, string $extension): string
-    {
-        $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . ".$extension");
-        $image->saveAs($path);
-
-        try {
-            return base64_encode(file_get_contents($path));
-        } finally {
-            File::delete($path);
+            File::delete("$path.svg");
+            File::delete("$path.png");
+            File::delete("$path.converted.$format");
         }
     }
 
@@ -805,88 +921,91 @@ abstract class ApiService
 
     /**
      * Generates a standardized array of transform parameters across AI Vision boundaries.
-     * Handles unsupported MIME type fallback conversions (AVIF/HEIC to PNG, WEBP to JPG) and dimensional bounding.
+     * Handles unsupported MIME type fallback conversions (SVG, AVIF and HEIC to WebP or PNG, others to JPG) and dimensional bounding.
      *
      * @param Asset $asset The original asset
      * @param int|null $maxLongEdge The maximum allowed length for the longest edge of the image
      * @param int $maxFileSizeMb The maximum file size in MB before a quality reduction is forced
-     * @param int|null $maxPatches OpenAI tile budget — total 512px patch count ceiling
-     * @param int|null $maxTokens Anthropic token budget — total pixel-area token ceiling
+     * @param int|null $maxPatches OpenAI tile budget — total 512px patch count ceiling (e.g. ceil(w/32)*ceil(h/32))
+     * @param int|null $maxTokens Anthropic token budget — total pixel-area token ceiling (e.g. (w*h)/750)
+     * @return array The calculated transform params suited for Craft's transform engine
      */
     protected function getVisionTransformParams(Asset $asset, ?int $maxLongEdge = null, int $maxFileSizeMb = 20, ?int $maxPatches = null, ?int $maxTokens = null): array
     {
         $aiAltTextService = app(AiAltTextService::class);
-        // SVG, AVIF and HEIC are converted to PNG, which is lossless. Any transparency is filled before this transform is
-        // used, see getFlattenedBase64() and getSvgBase64()
-        $preferPng = $aiAltTextService->isSvg($asset) || $aiAltTextService->isAvif($asset) || $aiAltTextService->isHeic($asset);
+        // SVG, AVIF and HEIC are converted to WebP, or PNG where WebP can't be written, see convertedFormat(). Any
+        // transparency is filled before this transform is used, see getFlattenedBase64() and getSvgBase64()
+        $keepDetail = $aiAltTextService->isSvg($asset) || $aiAltTextService->isAvif($asset) || $aiAltTextService->isHeic($asset);
 
+        // Set up transform parameters
         $transformParams = [];
 
+        // Decide if we need to convert the image to a different format
         $needsFormatConversion = $this->needsFormatConversion($asset);
 
+        // Always convert format if needed, regardless of dimensions
         if ($needsFormatConversion) {
-            $transformParams['format'] = $preferPng ? 'png' : 'jpg';
+            $transformParams['format'] = $keepDetail ? $this->convertedFormat() : 'jpg';
         }
 
-        // Animated GIFs are sent as a JPG of their first frame, rendered by getFirstFrameBase64(), so the format matches
-        if ($this->isAnimatedGif($asset)) {
-            Log::info("Asset {$asset->filename} is an animated GIF. Sending its first frame as a JPG.");
+        // Animated GIFs and WebPs are sent as JPGs of their frames, see getFramesBase64(), so the format matches
+        if ($this->isAnimated($asset)) {
+            Log::info("Asset {$asset->filename} is animated. Sending its frames as JPGs.");
             $transformParams['format'] = 'jpg';
         }
 
+        // Get original image dimensions
         $width = $asset->getWidth();
         $height = $asset->getHeight();
 
-        if ($maxLongEdge !== null && ($width > $maxLongEdge || $height > $maxLongEdge)) {
-            if ($width >= $height) {
-                $transformParams['width'] = $maxLongEdge;
-            } else {
-                $transformParams['height'] = $maxLongEdge;
-            }
+        // Each limit gives the longest edge it allows, and the smallest wins: the provider's long edge, OpenAI's patch
+        // budget and Anthropic's token budget. Craft's 'fit' mode preserves the aspect ratio
+        $longEdge = max($width, $height);
+        $limit = $longEdge;
+
+        // The provider's long edge, e.g. 500px for Anthropic's low detail level
+        if ($maxLongEdge !== null) {
+            $limit = min($limit, $maxLongEdge);
         }
 
+        // OpenAI patch budget: if the image would produce more tiles than allowed, scale down proportionally
         if ($maxPatches !== null) {
             $patchCount = ceil($width / 32) * ceil($height / 32);
             if ($patchCount > $maxPatches) {
-                $scaleFactor = sqrt($maxPatches / $patchCount);
-                $scaledLongEdge = (int) floor(max($width, $height) * $scaleFactor);
-                if ($width >= $height) {
-                    $transformParams['width'] = $scaledLongEdge;
-                } else {
-                    $transformParams['height'] = $scaledLongEdge;
-                }
+                $limit = min($limit, (int) floor($longEdge * sqrt($maxPatches / $patchCount)));
             }
         }
 
+        // Anthropic token budget: if the pixel area would exceed the token limit, scale down proportionally
         if ($maxTokens !== null) {
             $tokenCount = ($width * $height) / 750;
             if ($tokenCount > $maxTokens) {
-                $scaleFactor = sqrt(($maxTokens * 750) / ($width * $height));
-                $scaledLongEdge = (int) floor(max($width, $height) * $scaleFactor);
-                if ($width >= $height) {
-                    $transformParams['width'] = $scaledLongEdge;
-                } else {
-                    $transformParams['height'] = $scaledLongEdge;
-                }
+                $limit = min($limit, (int) floor($longEdge * sqrt(($maxTokens * 750) / ($width * $height))));
             }
         }
 
-        // Applied independently of the other transform params. Gating this on "no other transform
-        // has been set" meant an image needing both a resize and a quality reduction only ever got
-        // the resize - so for Anthropic (5MB) a large photo over the long-edge limit kept full
-        // quality and could still exceed the payload limit, which the base64 fallback can't fix.
-        //
-        // Heuristic on the *source* size: the transformed output's size isn't known until it's
-        // generated, so it errs toward reducing quality.
-        if ($asset->size > $maxFileSizeMb * 1024 * 1024) {
+        if ($limit < $longEdge) {
+            if ($width >= $height) {
+                // Wide/square image: cap the width
+                $transformParams['width'] = $limit;
+            } else {
+                // Tall image: cap the height
+                $transformParams['height'] = $limit;
+            }
+        }
+
+        // If the file exceeds the provider's max payload and no other transform has been set, reduce quality
+        if (empty($transformParams) && $asset->size > $maxFileSizeMb * 1024 * 1024) {
             Log::debug("{$asset->filename} is larger than {$maxFileSizeMb}MB, setting transform quality to 75");
             $transformParams['quality'] = 75;
         }
 
+        // Set mode fit for all transforms, done here so that the array evaluates to empty if no resizing or formatting occurs
         if (!empty($transformParams)) {
             $transformParams['mode'] = 'fit';
         }
 
         return $transformParams;
     }
+
 }

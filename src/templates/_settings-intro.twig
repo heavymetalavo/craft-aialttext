@@ -1,0 +1,32 @@
+{% set utilityUrl = cpUrl('utilities/ai-alt-text-bulk-actions') %}
+<div style="display: flex; flex-wrap: wrap; gap: 8px;">
+    <craft-button href="https://github.com/heavymetalavo/craft-aialttext#readme" target="_blank" icon="arrow-up-right-from-square">
+        {{ 'Read the docs'|t('ai-alt-text') }}
+    </craft-button>
+    <craft-button
+        type="button"
+        icon="bolt"
+        aria-expanded="false"
+        aria-controls="ai-alt-text-quick-start"
+        data-aat-quick-start-disclosure
+        data-show-label="{{ 'Show quick start'|t('ai-alt-text') }}"
+        data-hide-label="{{ 'Hide quick start'|t('ai-alt-text') }}"
+    >
+        <span data-aat-quick-start-label>{{ 'Show quick start'|t('ai-alt-text') }}</span>
+    </craft-button>
+    <craft-button href="{{ utilityUrl }}" icon="arrow-right" icon-position="suffix">
+        {{ 'Go to Utilities'|t('ai-alt-text') }}
+    </craft-button>
+</div>
+<div id="ai-alt-text-quick-start" inert>
+    <div>
+        {% apply markdown %}
+1. {{ 'Choose a provider and add its API key below.'|t('ai-alt-text') }}
+2. {{ 'Add the native Alternative Text field to your volumes’ field layouts and use it in your templates, for example with `asset.alt ?: asset.title`.'|t('ai-alt-text') }}
+3. {{ 'Check the field’s Translation Method. Sites that share alt text get one result between them. Enable **Save translated results for each site** to generate for every site.'|t('ai-alt-text') }}
+4. {{ 'Generate from an asset’s action menu, from the **Assets** manager after selecting images, from the [bulk actions utility]({url}), or from the [command line](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/console-commands.md). To generate on upload or replacement, enable **Generate for new image assets**.'|t('ai-alt-text', { url: utilityUrl }) }}
+
+{{ 'Generating for one selected asset starts immediately for the current site. Bulk generation, uploads, replacements, and generation for other sites run through the queue.'|t('ai-alt-text') }}
+        {% endapply %}
+    </div>
+</div>

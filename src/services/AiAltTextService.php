@@ -2,22 +2,28 @@
 
 namespace heavymetalavo\craftaialttext\services;
 
+use CraftCms\Cms\Asset\Data\Volume;
 use CraftCms\Cms\Asset\Elements\Asset;
 use CraftCms\Cms\Asset\Enums\FileKind;
+use CraftCms\Cms\Database\Table;
 use CraftCms\Cms\Element\Enums\MenuItemType;
-use CraftCms\Cms\Field\Enums\TranslationMethod;
 use CraftCms\Cms\Element\Events\{ElementActionMenuDescriptorsResolving, ElementActionMenuItemsResolving};
+use CraftCms\Cms\Element\Queries\AssetQuery;
+use CraftCms\Cms\Field\Enums\TranslationMethod;
 use CraftCms\Cms\Queue\Enums\JobStatus;
 use CraftCms\Cms\Queue\JobProgress;
 use CraftCms\Cms\Support\Env;
+use CraftCms\Cms\Support\Facades\{Elements, Images, Sites, Volumes};
 use CraftCms\Cms\Support\Url;
-use CraftCms\Cms\Support\Facades\{Elements, Images, Sites};
 use Exception;
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\jobs\GenerateAiAltText as GenerateAiAltTextJob;
 use Illuminate\Container\Attributes\Singleton;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\{Cache, DB};
+use Imagick;
+use RuntimeException;
 
 use function CraftCms\Cms\t;
 
@@ -46,7 +52,28 @@ class AiAltTextService
      */
     public function createJob(Asset $asset, $saveCurrentSiteOffQueue = false, $currentSiteId = null, $skipExistingJobCheck = false, $skipSaveTranslatedResultsToEachSiteSetting = false, ?array $existingJobs = null): bool
     {
+        if (($reason = $this->exclusionReason($asset)) !== null) {
+            Log::info("Not generating alt text for {$asset->filename} (ID: {$asset->id}): $reason");
+            return false;
+        }
+
+        if ($asset->kind !== FileKind::Image->value) {
+            Log::info(AiAltText::t('{filename} (ID: {id}) is not an image', ['filename' => $asset->filename, 'id' => $asset->id]));
+            return false;
+        }
+
+        // Skip SVG assets if SVG processing is off, or Craft's image driver can't read them
+        if ($this->isSvg($asset) && !$this->canProcessSvgs()) {
+            Log::debug("Skipping alt text generation for SVG asset {$asset->id} because SVG processing is off or Craft's image driver can't read SVGs.");
+            return false;
+        }
+
         $assetSiteId = (int)($currentSiteId ?? $asset->siteId);
+        $siteGroups = $this->siteIdsBySharedAltText($asset);
+        if ($assetSiteId !== $asset->siteId && !in_array($assetSiteId, array_merge(...array_values($siteGroups)), true)) {
+            $assetSiteId = $asset->siteId;
+        }
+
         $hasPlusOneSite = Sites::getAllSites()->count() > 1;
 
         // Check if there's already a job for this element
@@ -64,23 +91,12 @@ class AiAltTextService
             }
         }
 
-        if ($asset->kind !== FileKind::Image->value) {
-            Log::info(AiAltText::t('{filename} (ID: {id}) is not an image', ['filename' => $asset->filename, 'id' => $asset->id]));
-            return false;
-        }
-
-        // Skip SVG assets if SVG processing is off, or Craft's image driver can't read them
-        if ($this->isSvg($asset) && !$this->canProcessSvgs()) {
-            Log::debug("Skipping alt text generation for SVG asset {$asset->id} because SVG processing is off or Craft's image driver can't read SVGs.");
-            return false;
-        }
-
         $saveTranslatedResultsToEachSite = $skipSaveTranslatedResultsToEachSiteSetting
             ? false
             : AiAltText::settings()->saveTranslatedResultsToEachSite;
 
         // Sites that share alt text are generated once. The first set is the current site's, led by it.
-        $siteSets = $this->sitesSharingAltText($asset, $assetSiteId);
+        $siteSets = $this->sitesSharingAltText($siteGroups, $assetSiteId);
         $sharedSiteIds = array_slice(array_shift($siteSets), 1);
 
         if ($saveCurrentSiteOffQueue) {
@@ -99,7 +115,7 @@ class AiAltTextService
                 siteId: $assetSiteId,
                 sharedSiteIds: $sharedSiteIds,
                 description: $this->jobDescription($asset, $assetSiteId, $hasPlusOneSite),
-            ));
+            ))->afterCommit();
         }
 
         if (!$saveTranslatedResultsToEachSite) {
@@ -122,7 +138,7 @@ class AiAltTextService
                 siteId: $siteId,
                 sharedSiteIds: $siteIds,
                 description: $this->jobDescription($asset, $siteId, $hasPlusOneSite),
-            ));
+            ))->afterCommit();
         }
 
         return true;
@@ -140,12 +156,17 @@ class AiAltTextService
      * @param bool $includeExisting Whether the run includes assets that already have alt text
      * @param bool $allSites Whether the run covers every site, rather than just the asset's
      * @param string[]|null $existingJobs Pending job descriptions for the duplicate-job check
-     * @return string `queued`, `copied`, or `skipped` when an earlier site sharing its alt text handles
+     * @return string `queued`, `copied`, `excluded`, or `skipped` when an earlier site sharing its alt text handles
      * it, a job is already queued, or the asset isn't eligible
      * @throws Exception
      */
     public function createBulkJob(Asset $asset, bool $includeExisting, bool $allSites, ?array $existingJobs = null): string
     {
+        if (($reason = $this->exclusionReason($asset)) !== null) {
+            Log::info("Skipping {$asset->filename} (ID: {$asset->id}) in a bulk run: $reason");
+            return 'excluded';
+        }
+
         $siteIds = $this->siteIdsBySharedAltText($asset)[$this->sharedAltTextKey($asset)];
 
         if (!$includeExisting) {
@@ -177,17 +198,211 @@ class AiAltTextService
     }
 
     /**
+     * The regular expression for an excluded path, which can use `*` for any characters, including across folders, and
+     * matches the path itself, or, as a folder, everything in it, ignoring case.
+     * e.g. `staff*` matches `staff/amy.jpg` and `staffing/bob.jpg`, and `*.svg` matches every SVG.
+     */
+    private static function pathPatternRegex(string $pattern): string
+    {
+        return '~^' . strtr(preg_quote($pattern, '~'), ['\\*' => '.*']) . '(?:/.*)?$~iu';
+    }
+
+    /**
+     * The IDs of a volume's assets whose path matches a path pattern, as a subquery, in SQL. The same rule as
+     * pathPatternRegex(): the path itself, or as a folder, everything in it.
+     */
+    private function pathMatchIds(int $volumeId, string $pattern): Builder
+    {
+        $like = mb_strtolower(strtr($pattern, ['!' => '!!', '%' => '!%', '_' => '!_', '*' => '%']));
+        $query = DB::table(Table::ASSETS . ' as a')
+            ->select('a.id')
+            ->join(Table::VOLUMEFOLDERS . ' as f', 'f.id', '=', 'a.folderId')
+            ->where('a.volumeId', $volumeId);
+        $grammar = $query->getGrammar();
+        $folder = "COALESCE(" . $grammar->wrap('f.path') . ", '')";
+        $filename = $grammar->wrap('a.filename');
+        $assetPath = DB::connection()->getDriverName() === 'sqlite'
+            ? "LOWER($folder || $filename)"
+            : "LOWER(CONCAT($folder, $filename))";
+
+        return $query->where(function(Builder $query) use ($assetPath, $like) {
+            $query->whereRaw("$assetPath LIKE ? ESCAPE '!'", [$like])
+                ->orWhereRaw("$assetPath LIKE ? ESCAPE '!'", [$like . '/%']);
+        });
+    }
+
+    /**
+     * Limits an asset query to one volume, or to a path in it, for a bulk run of just that part of the library. A path
+     * is written, and matched, like an excluded path: a folder and everything in it, or files, with `*` for any
+     * characters. It doesn't override the Excluded assets settings, see withoutExcluded().
+     *
+     * @param string|null $path A path in the volume, already checked by scopePathError()
+     */
+    public function withinScope(AssetQuery $query, Volume $volume, ?string $path = null): AssetQuery
+    {
+        $query->volumeId($volume->id);
+        $pattern = trim($path ?? '', "/ \t");
+
+        if ($pattern !== '') {
+            $query->whereIn('assets.id', $this->pathMatchIds($volume->id, $pattern));
+        }
+
+        return $query;
+    }
+
+    /**
+     * Why a path for withinScope() can't be used, or null if it can, by the rules for an excluded path.
+     */
+    public function scopePathError(string $path): ?string
+    {
+        $path = trim($path, "/ \t");
+
+        if ($path === '') {
+            return AiAltText::t('Enter a path.');
+        }
+
+        if (trim($path, '*/') === '') {
+            return AiAltText::t('A path needs some text besides `*`. Leave it out to process the whole volume.');
+        }
+
+        if (preg_match('~(^|/)\.\.?(/|$)~', $path)) {
+            return AiAltText::t('Paths are relative to the volume, without `.` or `..` parts.');
+        }
+
+        return null;
+    }
+
+    /**
+     * Leaves the assets in excluded volumes and at excluded paths out of an asset query, in SQL, so coverage figures can count
+     * what generation can reach. The same rules as exclusionReason().
+     */
+    public function withoutExcluded(AssetQuery $query): AssetQuery
+    {
+        $settings = AiAltText::settings();
+
+        $volumeIds = [];
+        foreach ($settings->excludedVolumes as $uid) {
+            if ($volume = Volumes::getVolumeByUid($uid)) {
+                $volumeIds[] = $volume->id;
+            }
+        }
+
+        if ($volumeIds) {
+            $query->whereNotIn('assets.volumeId', $volumeIds);
+        }
+
+        foreach ($settings->excludedPaths as $row) {
+            $pattern = trim($row['path'] ?? '', "/ \t");
+            $volume = Volumes::getVolumeByUid($row['volumeUid'] ?? '');
+
+            if ($pattern === '' || !$volume) {
+                continue;
+            }
+
+            $query->whereNotIn('assets.id', $this->pathMatchIds($volume->id, $pattern));
+        }
+
+        return $query;
+    }
+
+    /**
+     * How many image assets on a site the Excluded volumes and Excluded paths settings leave out of the coverage
+     * figures, in one volume if given, and only those that already have alt text if $withAlt.
+     */
+    public function countExcluded(int $siteId, ?Volume $volume = null, bool $withAlt = false): int
+    {
+        $settings = AiAltText::settings();
+
+        if (empty($settings->excludedVolumes) && empty($settings->excludedPaths)) {
+            return 0;
+        }
+
+        $all = Asset::find()->kind(FileKind::Image->value)->siteId($siteId);
+
+        if ($volume) {
+            $this->withinScope($all, $volume);
+        }
+
+        if ($withAlt) {
+            $all->hasAlt(true);
+        }
+
+        return $all->count() - $this->withoutExcluded(clone $all)->count();
+    }
+
+    /**
+     * Why no alt text is generated for an asset under the Excluded assets settings, or null if it isn't excluded.
+     * This covers every way of generating: bulk runs, upload and file replacement, and generating for chosen assets.
+     *
+     * - Its volume is an excluded volume.
+     * - Its path in the volume matches an excluded path: a volume and a path in it, e.g. `staff`, for a folder and
+     *   everything in it, or `*.svg`, for files. `*` is a wildcard for any characters, including across folders.
+     *
+     * @return string|null The reason, e.g. `its volume is excluded`
+     */
+    public function exclusionReason(Asset $asset): ?string
+    {
+        $settings = AiAltText::settings();
+        if ((!$settings->excludedVolumes && !$settings->excludedPaths) || !$asset->getVolumeId()) {
+            return null;
+        }
+
+        $volume = $asset->getVolume();
+
+        if (in_array($volume->uid, $settings->excludedVolumes, true)) {
+            return "its volume ($volume->handle) is excluded";
+        }
+
+        // A broken folder ID means no path exclusion, rather than an error that could fail an upload
+        try {
+            // e.g. `staff/sub/amy.jpg` for a file in the sub folder of the staff folder, and `amy.jpg` in the root
+            $path = ltrim(($asset->getFolder()->path ?? '') . $asset->getFilename(), '/');
+        } catch (RuntimeException) {
+            $path = null;
+        }
+
+        foreach ($settings->excludedPaths as $row) {
+            $pattern = trim($row['path'] ?? '', "/ \t");
+            if ($path !== null && $pattern !== '' && ($row['volumeUid'] ?? null) === $volume->uid
+                && preg_match(self::pathPatternRegex($pattern), $path)
+            ) {
+                return "it matches the excluded path ($volume->handle/$pattern)";
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return int[]
+     */
+    private function supportedSiteIds(Asset $asset): array
+    {
+        $supported = [];
+        foreach ($asset->getSupportedSites() as $site) {
+            if (is_int($site)) {
+                $supported[] = $site;
+            } elseif ($site['propagate'] ?? true) {
+                $supported[] = $site['siteId'];
+            }
+        }
+        // Use Craft's site order so a bulk run and the sharing group agree on which site goes first.
+        return Sites::getAllSites()->pluck('id')->intersect($supported)->values()->all() ?: [$asset->siteId];
+    }
+
+    /**
      * The asset's sites, in sets that share alt text (see siteIdsBySharedAltText()). The current
      * site's set comes first, led by the current site.
      *
+     * @param int[][] $siteGroups
      * @return int[][] Site IDs
      */
-    private function sitesSharingAltText(Asset $asset, int $currentSiteId): array
+    private function sitesSharingAltText(array $siteGroups, int $currentSiteId): array
     {
         $currentSet = [$currentSiteId];
         $otherSets = [];
 
-        foreach ($this->siteIdsBySharedAltText($asset) as $siteIds) {
+        foreach ($siteGroups as $siteIds) {
             if (in_array($currentSiteId, $siteIds, true)) {
                 $currentSet = [$currentSiteId, ...array_diff($siteIds, [$currentSiteId])];
             } else {
@@ -208,23 +423,18 @@ class AiAltTextService
      */
     private function siteIdsBySharedAltText(Asset $asset): array
     {
-        // Not translatable gives every site the same key, so there's no need to load the asset on each site
+        $siteAssets = Asset::find()->id($asset->id)->site('*')->status(null)->indexBy('siteId')->all();
+        $siteAssets[$asset->siteId] = $asset;
+        // Older assets can be missing from sites that their volume currently propagates to.
+        $localized = array_values(array_intersect($this->supportedSiteIds($asset), array_keys($siteAssets)));
+
         if ($asset->getVolume()->altTranslationMethod === TranslationMethod::None) {
-            return [$this->sharedAltTextKey($asset) => Sites::getAllSites()->map(fn($site) => $site->id)->values()->all()];
+            return [$this->sharedAltTextKey($asset) => $localized];
         }
 
-        $siteAssets = collect(Asset::find()->id($asset->id)->site('*')->all())->keyBy('siteId')->all();
         $siteIds = [];
-
-        foreach (Sites::getAllSites() as $site) {
-            // A new asset is generated for as soon as it's saved, before Craft has propagated it to its
-            // other sites, so a site it isn't on yet works out its key from a copy of it
-            if (!isset($siteAssets[$site->id])) {
-                $siteAssets[$site->id] = clone $asset;
-                $siteAssets[$site->id]->siteId = $site->id;
-            }
-
-            $siteIds[$this->sharedAltTextKey($siteAssets[$site->id])][] = $site->id;
+        foreach ($localized as $siteId) {
+            $siteIds[$this->sharedAltTextKey($siteAssets[$siteId])][] = $siteId;
         }
 
         return $siteIds;
@@ -311,20 +521,29 @@ class AiAltTextService
     {
         $settings = AiAltText::settings();
         $provider = Env::parse($settings->aiProvider);
+        $prompt = Env::parse($settings->prompt);
+
+        if (!is_string($prompt) || trim($prompt) === '') {
+            return AiAltText::t('The Prompt setting must resolve to non-empty text.');
+        }
 
         if ($provider === '' || $provider === null) {
             return AiAltText::t('No AI provider is configured. Choose one in the AI Alt Text plugin settings.');
         }
 
-        if (!in_array($provider, ['openai', 'anthropic', 'langdock', 'openrouter'], true)) {
-            return AiAltText::t('"{provider}" is not a supported AI provider. Choose OpenAI, Anthropic, Langdock or OpenRouter in the AI Alt Text plugin settings.', ['provider' => $provider]);
+        if (!in_array($provider, ['openai', 'anthropic', 'google', 'langdock', 'openrouter', 'huggingface', 'custom'], true)) {
+            return AiAltText::t('"{provider}" is not a supported AI provider. Choose OpenAI, Anthropic, Google, Langdock, OpenRouter, Hugging Face or a custom endpoint in the AI Alt Text plugin settings.', ['provider' => $provider]);
         }
 
-        [$label, $apiKey] = match ($provider) {
-            'anthropic' => ['Anthropic', $settings->anthropicApiKey],
-            'langdock' => ['Langdock', $settings->langdockApiKey],
-            'openai' => ['OpenAI', $settings->openAiApiKey],
-            'openrouter' => ['OpenRouter', $settings->openRouterApiKey],
+        // An empty Google model uses the default one, see GoogleService, so it's never missing
+        [$label, $apiKey, $model] = match ($provider) {
+            'anthropic' => ['Anthropic', $settings->anthropicApiKey, $settings->anthropicModel],
+            'google' => ['Google', $settings->googleApiKey, \heavymetalavo\craftaialttext\models\Settings::DEFAULT_GOOGLE_MODEL],
+            'langdock' => ['Langdock', $settings->langdockApiKey, $settings->langdockModel],
+            'openai' => ['OpenAI', $settings->openAiApiKey, $settings->openAiModel],
+            'openrouter' => ['OpenRouter', $settings->openRouterApiKey, $settings->openRouterModel],
+            'huggingface' => ['Hugging Face', $settings->huggingFaceApiKey, $settings->huggingFaceModel],
+            'custom' => ['Custom endpoint', $settings->customApiKey, $settings->customModel],
         };
 
         $apiKey = Env::parse($apiKey);
@@ -333,11 +552,73 @@ class AiAltTextService
             return AiAltText::t('No API key is configured for the {provider} provider. Add one in the AI Alt Text plugin settings.', ['provider' => $label]);
         }
 
+        if ($provider === 'custom' && !preg_match('#^https?://#i', (string)Env::parse($settings->customBaseUrl))) {
+            return AiAltText::t('The custom endpoint needs a base URL starting with https:// or http://. Add one in the AI Alt Text plugin settings.');
+        }
+
+        if ($provider === 'custom' && !in_array(Env::parse($settings->customApiFormat), ['responses', 'messages', 'chat-completions', 'interactions'], true)) {
+            return AiAltText::t('The custom endpoint API format must be the Responses API, the Messages API, the Chat Completions API or the Interactions API. Choose one in the AI Alt Text plugin settings.');
+        }
+
+        // Without this the request is built and refused, with an error that reads "Model cannot be blank"
+        $model = Env::parse($model);
+
+        if ($model === '' || $model === null) {
+            return AiAltText::t('No model is configured for the {provider} provider. Set one in the AI Alt Text plugin settings.', ['provider' => $label]);
+        }
+
         if ($provider === 'langdock' && !in_array(Env::parse($settings->langdockModelAuthor), ['anthropic', 'openai'], true)) {
             return AiAltText::t('The Langdock Model Author must be Anthropic or OpenAI. Choose one in the AI Alt Text plugin settings.');
         }
 
         return null;
+    }
+
+    /**
+     * How many seconds jobs for the configured provider and model should wait before sending another request, because
+     * one of them hit its rate limit, see pauseForRateLimit(). 0 if they needn't.
+     */
+    public function rateLimitWait(): int
+    {
+        $until = Cache::get($this->rateLimitCacheKey(), false);
+
+        return $until === false ? 0 : max(0, (int)$until - time());
+    }
+
+    /**
+     * Makes jobs for the configured provider and model wait before sending another request, so a bulk run doesn't keep
+     * hitting a rate limit and slows to the rate the account allows. Shared through Craft's cache, so it reaches every
+     * queue worker.
+     *
+     * An existing pause that would last longer is kept, so a later rate limit never shortens it.
+     *
+     * @param int $seconds How long to wait
+     */
+    public function pauseForRateLimit(int $seconds): void
+    {
+        $seconds = max($seconds, $this->rateLimitWait());
+        Cache::put($this->rateLimitCacheKey(), time() + $seconds, $seconds);
+    }
+
+    /**
+     * The cache key of a rate limit pause: one per provider and model, as limits apply per model on OpenRouter.
+     */
+    private function rateLimitCacheKey(): string
+    {
+        $settings = AiAltText::settings();
+        $provider = (string)Env::parse($settings->aiProvider);
+        $model = match ($provider) {
+            'anthropic' => $settings->anthropicModel,
+            'google' => $settings->googleModel,
+            'langdock' => $settings->langdockModel,
+            'openai' => $settings->openAiModel,
+            'openrouter' => $settings->openRouterModel,
+            'huggingface' => $settings->huggingFaceModel,
+            'custom' => $settings->customModel,
+            default => '',
+        };
+
+        return 'ai-alt-text:rate-limit-pause:' . md5($provider . ':' . Env::parse($model));
     }
 
     /**
@@ -350,11 +631,19 @@ class AiAltTextService
 
         return match (Env::parse($settings->aiProvider)) {
             'anthropic' => app(AnthropicService::class),
+            'google' => app(GoogleService::class),
             'langdock' => Env::parse($settings->langdockModelAuthor) === 'openai'
                 ? app(LangdockOpenAiService::class)
                 : app(LangdockAnthropicService::class),
             'openai' => app(OpenAiService::class),
             'openrouter' => app(OpenRouterService::class),
+            'huggingface' => app(HuggingFaceService::class),
+            'custom' => match (Env::parse($settings->customApiFormat)) {
+                'messages' => app(CustomMessagesService::class),
+                'chat-completions' => app(CustomChatCompletionsService::class),
+                'interactions' => app(CustomInteractionsService::class),
+                default => app(CustomResponsesService::class),
+            },
         };
     }
 
@@ -424,7 +713,12 @@ class AiAltTextService
      */
     public function canProcessSvgs(): bool
     {
-        return AiAltText::settings()->processSvgs && Images::getIsImagick();
+        return AiAltText::settings()->processSvgs && $this->canReadSvgs();
+    }
+
+    public function canReadSvgs(): bool
+    {
+        return Images::getIsImagick() && Imagick::queryFormats('SVG') !== [];
     }
 
     /**

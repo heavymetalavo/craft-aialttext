@@ -3,10 +3,11 @@
 namespace heavymetalavo\craftaialttext\services;
 
 use CraftCms\Cms\Asset\Elements\Asset;
-use CraftCms\Cms\Support\Json;
+use CraftCms\Cms\Support\{Env, Json};
 use Exception;
 use GuzzleHttp\Exception\{GuzzleException, RequestException};
 use heavymetalavo\craftaialttext\AiAltText;
+use heavymetalavo\craftaialttext\errors\RateLimitException;
 use heavymetalavo\craftaialttext\models\api\{OpenAiRequest, OpenAiResponse};
 use heavymetalavo\craftaialttext\models\Settings;
 use Illuminate\Support\Facades\Log;
@@ -16,7 +17,7 @@ use Illuminate\Support\Facades\Log;
  *
  * The base for every provider that serves the Responses API (`POST {baseUrl}/responses`), which OpenAI designed and
  * the Open Responses spec (https://www.openresponses.org/) now describes. That is OpenAI itself and hosts such as
- * Langdock and OpenRouter. It builds the request, sends it, reads the response and generates the alt text.
+ * Langdock and OpenRouter, and a custom endpoint. It builds the request, sends it, reads the response and generates the alt text.
  *
  * A provider extends it to say where it lives (`baseUrl`), which settings it reads (`applySettings()`,
  * `imageDetailLevel()`, `reasoningEffort()`) and what to call itself in log lines and messages (`providerLabel`).
@@ -63,12 +64,15 @@ abstract class ResponsesApiService extends ApiService
     }
 
     /**
+     * Constructor
+     *
      * Initializes the service with the API key and model from the plugin settings.
-     */
+     *
+         */
     public function __construct()
     {
-        parent::__construct();
         $this->applySettings(AiAltText::settings());
+        parent::__construct();
     }
 
     /**
@@ -119,17 +123,22 @@ abstract class ResponsesApiService extends ApiService
             $responseBody = (string)$response->getBody();
             $this->logResponse($url, $response->getStatusCode(), $responseBody, microtime(true) - $requestStartedAt);
 
+            // Create response model and parse the response
             $responseModel = (new OpenAiResponse())->setProviderLabel($this->providerLabel);
             if (!$responseModel->parseResponse($responseBody)) {
+                // If parsing failed, make sure we have an error message
                 if (!$responseModel->hasError()) {
                     $responseModel->setError('Failed to parse ' . $this->providerLabel . ' API response');
                 }
-                Log::warning('Response parsing failed: ' . $responseModel->getErrorMessage());
+                $errorMsg = 'Response parsing failed: ' . $responseModel->getErrorMessage();
+                Log::warning($errorMsg);
             }
 
+            // Make sure the response model is valid
             if (!$responseModel->validate()) {
                 $errorMsg = 'Response validation failed: ' . Json::encode($responseModel->errors()->toArray());
                 Log::warning($errorMsg);
+                // Set error if not already set
                 if (!$responseModel->hasError()) {
                     $responseModel->setError($errorMsg);
                 }
@@ -139,14 +148,30 @@ abstract class ResponsesApiService extends ApiService
 
         } catch (Exception $e) {
             if ($requestStartedAt !== null) {
-                Log::debug(sprintf('%s API request failed after %.3fs', $this->providerLabel, microtime(true) - $requestStartedAt));
+                Log::debug(sprintf(
+                    '%s API request failed after %.3fs',
+                    $this->providerLabel,
+                    microtime(true) - $requestStartedAt
+                ));
             }
 
             $errorResponse = new OpenAiResponse();
 
+            // Check if this is a Guzzle exception with a response
             if ($e instanceof RequestException && $e->hasResponse()) {
+                // Get the response body and parse it
                 $responseBody = (string) $e->getResponse()->getBody();
                 $errorData = json_decode($responseBody, true);
+
+                // OpenAI also answers 429 when the account is out of credit (`insufficient_quota`), which waiting
+                // won't fix, so that fails straight away rather than being retried as a rate limit. OpenRouter passes
+                // the upstream provider's error on in `error.metadata.raw`, as a string.
+                $rawError = $errorData['error']['metadata']['raw'] ?? null;
+                $outOfCredit = in_array('insufficient_quota', [$errorData['error']['code'] ?? null, $errorData['error']['type'] ?? null], true)
+                    || (is_string($rawError) && str_contains($rawError, 'insufficient_quota'));
+                if ($e->getResponse()->getStatusCode() === 429 && !$outOfCredit) {
+                    $errorResponse->rateLimitedFor = RateLimitException::retryAfter($e->getResponse()) ?? 0;
+                }
 
                 // Extract just the error message from the response. Langdock reports some errors
                 // as a flat {"message": "..."} rather than an error object.
@@ -154,12 +179,15 @@ abstract class ResponsesApiService extends ApiService
                 if (is_string($apiErrorMessage)) {
                     $errorMsg = $this->providerLabel . ' API error: ' . $apiErrorMessage;
                     Log::error($this->providerLabel . ' API error: ' . trim($responseBody));
+
                     $errorResponse->setError($errorMsg, $errorData['error'] ?? null);
                     return $errorResponse;
                 }
             }
 
+            // Fall back to generic error handling
             Log::error($this->providerLabel . ' API request failed: ' . $e->getMessage());
+
             $errorResponse->setError($e->getMessage());
             return $errorResponse;
         }
@@ -179,7 +207,13 @@ abstract class ResponsesApiService extends ApiService
     }
 
     /**
-     * Generates alt text for an asset using a vision model through the Responses API.
+     * Generates alt text for an asset using a vision model through the Responses API
+     *
+     * This method:
+     * - Creates the necessary request structure with text prompt and image
+     * - Sends the request to the provider
+     * - Processes the response
+     * - Handles any errors that occur during the process
      *
      * @param Asset $asset The asset to generate alt text for
      * @param int|null $siteId The site the alt text is for, which sets the language of the prompt's site variables
@@ -190,6 +224,7 @@ abstract class ResponsesApiService extends ApiService
      */
     public function generateAltText(Asset $asset, ?int $siteId = null, bool $forceBase64 = false): string
     {
+        // Validate image support using the parent base service method
         if (!$this->validateImageSupport($asset)) {
             return '';
         }
@@ -199,18 +234,17 @@ abstract class ResponsesApiService extends ApiService
 
         $transformParams = $this->visionTransformParams($asset);
 
-        // Checked on the original file, as the transform below converts GIFs and SVGs
-        $isAnimatedGif = $this->isAnimatedGif($asset);
+        // Detect animation and SVG on the original file before choosing the output format.
+        $isAnimated = $this->isAnimated($asset);
         $isSvg = app(AiAltTextService::class)->isSvg($asset);
         // Transparent images are flattened here, as models don't reliably see transparency, see getFlattenedBase64()
-        $flattenedBase64 = ($isAnimatedGif || $isSvg) ? null : $this->getFlattenedBase64($asset, $transformParams);
+        $flattenedBase64 = ($isAnimated || $isSvg) ? null : $this->getFlattenedBase64($asset, $transformParams);
 
-        // The MIME type of the image sent: a JPG for a filled image and a PNG for an SVG, as both are rendered here
-        // (an SVG can't use getMimeType(), which stays image/svg+xml when Craft's transformSvgs is off). Anything
-        // else uses getMimeType(): the transform's output format, or the original's without one
+        // Animated frames and images with a flattened background are rendered here as JPEGs.
+        // Looking up a Craft transform's MIME type can queue an unused transform.
         $mimeType = match (true) {
-            $flattenedBase64 !== null => 'image/jpeg',
-            $isSvg => 'image/png',
+            $isAnimated || $flattenedBase64 !== null => 'image/jpeg',
+            $isSvg => 'image/' . $this->convertedFormat(),
             default => $asset->getMimeType($transformParams ?: null),
         };
 
@@ -218,24 +252,29 @@ abstract class ResponsesApiService extends ApiService
             throw new Exception("Asset transform produced unsupported MIME type: $mimeType. Supported formats are: " . implode(', ', self::ACCEPTED_MIME_TYPES));
         }
 
-        // Animated GIFs, SVGs and transparent images are rendered here and sent as base64, see getFirstFrameBase64(),
-        // getSvgBase64() and getFlattenedBase64()
-        $imageUrl = ($isAnimatedGif || $isSvg || $flattenedBase64 !== null) ? null : $this->getTransformedUrl($asset, $transformParams);
+        // Animated images, SVGs and transparent images are rendered here and sent as base64.
+        $useBase64 = $forceBase64 || AiAltText::settings()->sendImagesAsBase64
+            || $isAnimated || $isSvg || $flattenedBase64 !== null;
+        $imageUrl = $useBase64 ? null : $this->getTransformedUrl($asset, $transformParams);
 
         // If we have a URL, resolve root-relative URLs to the site base; leave absolute URLs as-is
         if (!empty($imageUrl)) {
             $imageUrl = $this->resolveAssetUrl($asset, $imageUrl);
         }
 
+        $imageUrls = [$imageUrl];
+
         // If no public URL is available, or base64 is forced
-        if ($forceBase64 || empty($imageUrl) || !$asset->getVolume()->getFs()->hasUrls) {
-            $base64Image = match (true) {
-                $flattenedBase64 !== null => $flattenedBase64,
-                $isAnimatedGif => $this->getFirstFrameBase64($asset, $transformParams),
-                $isSvg => $this->getSvgBase64($asset, $transformParams),
-                default => $this->getAssetBase64String($asset, $transformParams),
+        if (!$imageUrl) {
+            $base64Images = match (true) {
+                $flattenedBase64 !== null => [$flattenedBase64],
+                $isAnimated => $this->getFramesBase64($asset, $transformParams),
+                $isSvg => [$this->getSvgBase64($asset, $transformParams)],
+                default => [$this->getAssetBase64String($asset, $transformParams)],
             };
-            $imageUrl = "data:$mimeType;base64,$base64Image";
+            // Replace URL with data strings
+            $imageUrls = array_map(fn(string $base64Image) => "data:$mimeType;base64,$base64Image", $base64Images);
+            $imageUrl = $imageUrls[0];
         }
 
         // Use the configured detail level for images over 512px on either side. Smaller images keep the request
@@ -249,31 +288,38 @@ abstract class ResponsesApiService extends ApiService
 
         $prompt = $this->resolvePrompt($asset, $siteId);
 
+        // Log asset info for debugging
         Log::info('Generating alt text with ' . $this->providerLabel . ' for asset: ' . $asset->filename . ' (' . (str_starts_with($imageUrl, 'data:') ? substr($imageUrl, 0, 30) . '…' : $imageUrl) . ')');
 
+        // Create and populate the request model
         $request = new OpenAiRequest();
         $request->model = $this->model;
         $request->setInstructions($prompt)
-            ->setPrompt($this->generateTrigger())
-            ->setImageUrl($imageUrl)
+            ->setPrompt($this->generateTrigger(count($imageUrls)))
+            ->setImageUrls($imageUrls)
             ->setReasoningEffort($this->reasoningEffort());
 
+        // Only set detail if the image is large enough
         if ($detail !== null) {
             $request->setDetail($detail);
         }
 
+        // Validate the request
         if (!$request->validate()) {
             throw new Exception('Invalid request: ' . Json::encode($request->errors()->toArray()));
         }
 
+        // Convert to array explicitly to avoid potential object-to-array conversion issues
         $requestArray = $request->toArray();
 
         if ($this->sendStoreFalse) {
             $requestArray['store'] = false;
         }
 
+        // Send the request
         $response = $this->sendRequest($requestArray);
 
+        // Check for errors from the API
         if ($response->hasError()) {
             $errorDetails = $response->error['details'] ?? null;
             $isBase64 = strpos($imageUrl, 'data:') === 0;
@@ -283,9 +329,14 @@ abstract class ResponsesApiService extends ApiService
                 return $this->generateAltText($asset, $siteId, true);
             }
 
+            if ($response->rateLimitedFor !== null) {
+                throw new RateLimitException($response->getErrorMessage(), $response->rateLimitedFor ?: null);
+            }
+
             throw new Exception($response->getErrorMessage());
         }
 
+        // If output is empty, log and return empty string
         if (empty($response->outputText)) {
             Log::warning('No alt text was generated for asset: ' . $asset->filename);
             return '';

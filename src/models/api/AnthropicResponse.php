@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Log;
 /**
  * Anthropic Response Model
  *
- * Parses and represents a response from the Anthropic Messages API.
+ * Represents a response from the Anthropic API.
  */
 class AnthropicResponse extends Component
 {
@@ -30,7 +30,7 @@ class AnthropicResponse extends Component
     }
 
     /**
-     * Parse the API response and populate the model properties.
+     * Parse the API response and populate the model properties
      */
     public function parseResponse(string $responseBody): bool
     {
@@ -65,13 +65,16 @@ class AnthropicResponse extends Component
             }
 
             return $this->validate();
-        } catch (Exception $e) {
+        } catch (Exception|\TypeError $e) {
             Log::error('Failed to parse ' . $this->providerLabel . ' response: ' . $e->getMessage());
             $this->setError('Failed to parse response: ' . $e->getMessage());
             return false;
         }
     }
 
+    /**
+     * Set an error message on the response
+     */
     public function setError(string $message, ?array $details = null): void
     {
         $this->error = [
@@ -80,6 +83,9 @@ class AnthropicResponse extends Component
         ];
     }
 
+    /**
+     * Get the raw response data
+     */
     public function getRawData(): ?array
     {
         return $this->rawData;
@@ -95,16 +101,25 @@ class AnthropicResponse extends Component
         ]);
     }
 
+    /**
+     * Checks if the response contains an error.
+     */
     public function hasError(): bool
     {
         return $this->error !== null;
     }
 
+    /**
+     * Gets the error message from the response.
+     */
     public function getErrorMessage(): string
     {
         return $this->error['message'] ?? '';
     }
 
+    /**
+     * Gets the generated text from the response.
+     */
     public function getText(): string
     {
         return $this->outputText;
