@@ -59,8 +59,8 @@ class GenerateAiAltText extends BaseJob
 
         // Checked here rather than when queued, as the queue runner's ImageMagick may differ from the web server's.
         // Skipped rather than failed, as retrying wouldn't help.
-        if ($service->isSvg($asset) && !$service->canReadSvgs()) {
-            Craft::warning("Not generating alt text for {$asset->filename} (ID: {$asset->id}): Craft's image driver on this queue runner can't read SVGs. It needs ImageMagick with its SVG coder, e.g. the imagemagick-svg package on Alpine.", __METHOD__);
+        if ($service->isSvg($asset) && !$service->canProcessSvgs($asset)) {
+            Craft::warning("Not generating alt text for {$asset->filename} (ID: {$asset->id}): Process SVGs is off, or this SVG can't be rendered. Craft's image driver on this queue runner can't read SVGs (it needs ImageMagick with its SVG coder, e.g. the imagemagick-svg package on Alpine), and the asset's volume doesn't transform SVGs through Servd's image service.", __METHOD__);
             return;
         }
 

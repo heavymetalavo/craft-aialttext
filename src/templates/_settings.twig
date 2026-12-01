@@ -865,16 +865,20 @@ document.getElementById({{ 'prompt-default'|namespaceInputId|json_encode|raw }})
     errors: settings.getErrors('generateForNewAssets'),
 }) }}
 
+{% set aiAltTextService = craft.app.plugins.getPlugin('ai-alt-text').aiAltTextService %}
+{% set servdRendersSvgs = not aiAltTextService.canReadSvgs() and aiAltTextService.servdSvgTransformsOn() %}
 {{ forms.lightswitchField({
     label: 'Process SVGs'|t('ai-alt-text'),
     id: 'processSvgs',
     name: 'processSvgs',
     instructions: "Attempt to generate alt text for SVG files when they are uploaded or batch processed."|t("ai-alt-text"),
+    tip: servdRendersSvgs ? "Craft's image driver here can't read SVGs, so SVGs on Servd volumes are rendered by Servd's image service, and other SVGs are skipped."|t("ai-alt-text"),
     warning: [
         config.processSvgs is defined ? configWarning('processSvgs'),
-        not craft.app.images.isImagick
-            ? "Craft is using the GD image driver here, which can't read SVGs, so SVGs generated straight away are skipped. Queued SVGs are skipped too, unless your queue runs on a server with Craft's Imagick image driver."|t("ai-alt-text")
-            : (not craft.app.plugins.getPlugin('ai-alt-text').aiAltTextService.canReadSvgs() ? "ImageMagick here can't read SVGs, so SVGs generated straight away are skipped. Queued SVGs are skipped too, unless your queue runs on a server whose ImageMagick has its SVG coder, e.g. the `imagemagick-svg` package on Alpine."|t("ai-alt-text")),
+        aiAltTextService.canReadSvgs() or servdRendersSvgs ? null
+            : (craft.app.plugins.isPluginEnabled('servd-asset-storage') ? "Craft's image driver here can't read SVGs, so SVGs are skipped. Set Servd's **Transform SVGs** setting to transform them, so Servd's image service renders them."|t("ai-alt-text")
+            : (not craft.app.images.isImagick ? "Craft is using the GD image driver here, which can't read SVGs, so SVGs generated straight away are skipped. Queued SVGs are skipped too, unless your queue runs on a server with Craft's Imagick image driver."|t("ai-alt-text")
+            : "ImageMagick here can't read SVGs, so SVGs generated straight away are skipped. Queued SVGs are skipped too, unless your queue runs on a server whose ImageMagick has its SVG coder, e.g. the `imagemagick-svg` package on Alpine."|t("ai-alt-text"))),
     ]|filter|join(' '),
     on: settings.processSvgs,
     errors: settings.getErrors('processSvgs'),
