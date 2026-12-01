@@ -12,7 +12,7 @@ This plugin requires:
 - An Anthropic, OpenAI, Google, Langdock, OpenRouter, Hugging Face or custom endpoint API key, see [AI providers](providers.md)
 
 Recommended:
-- ImageMagick with an SVG renderer, so SVGs are described accurately; without one, gradients lose their shading. GD can't read SVGs, so they're skipped. See [Images](images.md#svg-renderers) for what each server may need.
+- ImageMagick with an SVG renderer, so SVGs are described accurately; without one, gradients lose their shading. Where GD or ImageMagick can't read SVGs, they're rendered through Craft's image transforms, which needs an image service that renders SVGs. See [Images](images.md#svg-renderers) for what each server may need.
 
 ## 📥 Installation
 

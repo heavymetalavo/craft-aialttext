@@ -81,11 +81,9 @@ class AiAltTextService extends Component
             return false;
         }
 
-        // Skip SVG assets if SVG processing is off. Whether they can be rendered is only checked here when this site is
-        // generated now, in this process. Queued jobs check it when they run, as the queue runner may be set up
-        // differently from the web server, see GenerateAiAltText::execute().
-        if ($this->isSvg($asset) && !($saveCurrentSiteOffQueue ? $this->canProcessSvgs($asset) : AiAltText::getInstance()->getSettings()->processSvgs)) {
-            Craft::debug("Skipping alt text generation for SVG asset {$asset->id} because SVG processing is off or Craft's image driver can't read SVGs.", __METHOD__);
+        // Skip SVG assets if SVG processing is off
+        if ($this->isSvg($asset) && !$this->canProcessSvgs()) {
+            Craft::debug("Skipping alt text generation for SVG asset {$asset->id} because SVG processing is off.", __METHOD__);
             return false;
         }
 
@@ -678,46 +676,12 @@ class AiAltTextService extends Component
     }
 
     /**
-     * Whether an SVG gets alt text: the Process SVGs setting is on, and it can be rendered, either by Craft's image
-     * driver (see canReadSvgs()) or by Servd's image service (see servdTransformsSvg()).
+     * Whether SVGs get alt text: the Process SVGs setting is on. They're rendered by Craft's image driver where it can
+     * read SVGs (see canReadSvgs()), otherwise through Craft's image transforms, see ApiService::getSvgBase64().
      */
-    public function canProcessSvgs(Asset $asset): bool
+    public function canProcessSvgs(): bool
     {
-        return AiAltText::getInstance()->getSettings()->processSvgs && ($this->canReadSvgs() || $this->servdTransformsSvg($asset));
-    }
-
-    /**
-     * Whether Servd's image service converts this SVG to other formats, so it can be rendered there when Craft's image
-     * driver can't read SVGs. It's on a Servd volume with transforms on, and Servd's Transform SVGs setting allows it.
-     * These are the checks Servd's plugin makes before transforming an asset, see AssetsPlatform::handleAssetTransform().
-     */
-    public function servdTransformsSvg(Asset $asset): bool
-    {
-        $fs = $asset->getVolume()->getFs();
-
-        // instanceof is false, rather than an error, when the Servd plugin isn't installed
-        if (!$fs instanceof \servd\AssetStorage\AssetsPlatform\Fs || $fs->disableTransforms) {
-            return false;
-        }
-
-        return $this->servdSvgTransformsOn();
-    }
-
-    /**
-     * Whether Servd's plugin settings let its image service transform SVGs: transforms aren't off, and Transform SVGs
-     * is on, or follows Craft's `transformSvgs` setting and that's on. Volumes can still turn transforms off.
-     */
-    public function servdSvgTransformsOn(): bool
-    {
-        $servd = Craft::$app->getPlugins()->getPlugin('servd-asset-storage');
-
-        if (!$servd || $servd->getSettings()->disableTransforms) {
-            return false;
-        }
-
-        $transformSvgs = $servd->getSettings()->transformSvgs;
-
-        return $transformSvgs === 'yes' || ($transformSvgs === 'craft' && Craft::$app->getConfig()->getGeneral()->transformSvgs);
+        return AiAltText::getInstance()->getSettings()->processSvgs;
     }
 
     /**

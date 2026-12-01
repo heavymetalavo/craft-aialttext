@@ -2,8 +2,7 @@
 
 ## Unreleased
 
-- Fixed SVGs being skipped on Servd, whose ImageMagick can't read SVGs. SVGs on Servd volumes are now rendered by Servd's image service when the Servd plugin's **Transform SVGs** setting allows it. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/images.md).
-- Fixed SVGs being skipped when the web server's ImageMagick can't read them but the queue runner's can. Queued jobs now check the server they run on.
+- Fixed SVGs being skipped where Craft's image driver can't read them, such as on Servd. When **Process SVGs** is on, they're now rendered through Craft's image transforms instead, which works with an image service that renders SVGs. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/images.md).
 
 ## 5.5.0 - 2026-11-28
 
