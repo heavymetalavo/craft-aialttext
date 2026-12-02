@@ -871,7 +871,7 @@ document.getElementById({{ 'prompt-default'|namespaceInputId|json_encode|raw }})
     name: 'processSvgs',
     instructions: "Attempt to generate alt text for SVG files when they are uploaded or batch processed."|t("ai-alt-text"),
     tip: not craft.app.plugins.getPlugin('ai-alt-text').aiAltTextService.canReadSvgs()
-        ? "Craft's image driver here can't read SVGs (GD can't, and ImageMagick needs its SVG coder, e.g. the `imagemagick-svg` package on Alpine), so SVGs are rendered through Craft's image transforms instead. That works when an image service that renders SVGs handles your transforms, such as an image CDN with SVG transforms on. Otherwise, generating alt text for SVGs fails."|t("ai-alt-text"),
+        ? "Craft's image driver on this environment can't read SVGs, so they're rendered through Craft's image transforms instead. That still works when your transforms are handled by an image service that renders SVGs, such as imgix or Servd's asset platform with SVG transforms on. Otherwise, generating alt text for SVGs will fail while this setting is on."|t("ai-alt-text"),
     warning: config.processSvgs is defined ? configWarning('processSvgs'),
     on: settings.processSvgs,
     errors: settings.getErrors('processSvgs'),
