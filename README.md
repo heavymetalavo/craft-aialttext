@@ -24,6 +24,19 @@ Write alt text for every image on your Craft site with AI: one click, in bulk, o
 
 ![How it works, in four steps. 1, triggered: on upload or file replacement, from an asset's action menu, for selected assets, from the bulk actions utility (all sites, a volume or a folder) or the command line. 2, prepared: SVG, AVIF, HEIC and HEIF are converted to WebP, animated GIFs and WebPs are sent as 3 frames, and large images are scaled to the provider's limits. 3, described: sent with your prompt to a vision model through Anthropic, OpenAI, Google, Hugging Face, Langdock, OpenRouter or a custom endpoint, which writes the alt text in the site's language. 4, saved: written to the asset's native alt field for that site and the sites that share it, and to your other sites if you choose. A single asset is generated straight away, everything else runs through Craft's queue where failed jobs can be retried and rate-limited jobs wait and try again, and excluded volumes and paths are skipped.](docs/images/how-it-works.png)
 
+## ♿ Why alt text matters
+
+Alt text is what screen readers read aloud and how search engines understand your images. Sources for the figures in the Plugin Store gallery:
+
+- [W3C Images Tutorial](https://www.w3.org/WAI/tutorials/images/): images must have text alternatives, required by WCAG 1.1.1 (Level A).
+- [Google image SEO best practices](https://developers.google.com/search/docs/appearance/google-images): Google uses alt text to understand an image's subject, and calls it the most important attribute for describing an image.
+- [Semrush, What Is Alt Text?](https://www.semrush.com/blog/alt-text/) (2025): search engines use alt text to understand and rank images.
+- [World Health Organization](https://www.who.int/news-room/fact-sheets/detail/blindness-and-visual-impairment) (2026): at least 2.2 billion people have a vision impairment.
+- [SparkToro](https://sparktoro.com/blog/new-research-how-often-do-americans-search-google-which-search-verticals-do-they-use/) (2025): Google Images gets about an eighth as many searches as Google.com (2024 US desktop data).
+- [Seyfarth Shaw](https://www.adatitleiii.com/2026/03/federal-court-website-accessibility-lawsuit-filings-bounce-back-in-2025/) (2026): 3,117 website accessibility lawsuits were filed in US federal courts in 2025.
+- [Click-Away Pound survey](https://clickawaypound.com/) (2019): UK disabled shoppers who leave hard-to-use sites take £17.1 billion elsewhere.
+- [European Accessibility Act, Directive (EU) 2019/882](https://eur-lex.europa.eu/eli/dir/2019/882/oj): covers online shops from 28 June 2025.
+
 ## 🎬 Video walkthrough
 
 A full walkthrough of all plugin features - [watch on YouTube](https://youtu.be/Kp0OQVfd4iw):
