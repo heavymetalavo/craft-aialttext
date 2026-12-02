@@ -584,17 +584,13 @@ abstract class ApiService extends Component
             return [$this->getFirstFrameBase64($asset, $transformParams)];
         }
 
-        // A GIF's frames are each read from the nearest one before them that doesn't depend on any earlier frame, so
-        // only the frames from there are held. Any other format is read whole.
-        $starts = [];
-
-        foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
-            $starts[$index] = $gif !== null ? $this->getGifStartIndex($gif, $index) : 0;
-        }
-
-        // The most held at once is a stretch of frames as stored, drawn onto a canvas along with the copy that
-        // restores it, see savePngFrames()
-        $bytes = max(array_map(fn(int $index) => array_sum(array_slice($sizes, $starts[$index], $index - $starts[$index] + 1)) + $canvasBytes * 2, array_keys($starts)));
+        // A GIF is streamed, one frame read at a time and drawn onto a canvas, see streamGifFrames(), so only the
+        // canvas, the copy that restores it and the largest frame are held. Any other format is read whole, so every
+        // frame up to the last one wanted is held as well.
+        $indexes = array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1)));
+        $bytes = $gif !== null
+            ? max($sizes) + $canvasBytes * 3
+            : array_sum(array_slice($sizes, 0, max($indexes) + 1)) + $canvasBytes * 2;
         $budget = $this->getImageMemoryBudget();
 
         if ($bytes > $budget) {
@@ -608,19 +604,14 @@ abstract class ApiService extends Component
         $paths = [];
 
         // Craft's images can only be loaded from a file
-        foreach (array_keys($starts) as $index) {
+        foreach ($indexes as $index) {
             $paths[$index] = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
         }
 
         try {
             try {
                 if ($gif !== null) {
-                    foreach ($paths as $index => $path) {
-                        $imagick = new Imagick();
-                        $imagick->readImageBlob($this->readGifSegment($source, $gif, $starts[$index], $index));
-                        $this->savePngFrames($imagick, [$index - $starts[$index] => $path]);
-                        $imagick->clear();
-                    }
+                    $this->streamGifFrames($source, $gif, $paths);
                 } else {
                     $imagick = new Imagick($source);
                     $this->savePngFrames($imagick, $paths);
@@ -833,24 +824,8 @@ abstract class ApiService extends Component
             for ($i = 0; $i <= max(array_keys($paths)); $i++) {
                 $animation->setIteratorIndex($i);
 
-                // What the last frame said to do with its area before the next is drawn: clear it, or put back the
-                // canvas from before it was drawn
-                if ($dispose === Imagick::DISPOSE_BACKGROUND && $area !== null) {
-                    $clear = new Imagick();
-                    $clear->newImage($area['width'], $area['height'], new ImagickPixel('transparent'));
-                    $canvas->compositeImage($clear, Imagick::COMPOSITE_COPY, $area['x'], $area['y']);
-                    $clear->clear();
-                } elseif ($dispose === Imagick::DISPOSE_PREVIOUS && $before !== null) {
-                    $canvas->clear();
-                    $canvas = $before;
-                }
-
-                $dispose = $animation->getImageDispose();
                 $page = $animation->getImagePage();
-                $area = ['width' => $animation->getImageWidth(), 'height' => $animation->getImageHeight(), 'x' => $page['x'], 'y' => $page['y']];
-                $before = $dispose === Imagick::DISPOSE_PREVIOUS ? clone $canvas : null;
-
-                $canvas->compositeImage($animation, Imagick::COMPOSITE_OVER, $area['x'], $area['y']);
+                $this->drawFrame($canvas, $before, $dispose, $area, $animation, $animation->getImageDispose(), ['width' => $animation->getImageWidth(), 'height' => $animation->getImageHeight(), 'x' => $page['x'], 'y' => $page['y']]);
 
                 if (isset($paths[$i])) {
                     $canvas->writeImage($paths[$i]);
@@ -860,6 +835,95 @@ abstract class ApiService extends Component
             $canvas->clear();
             $before?->clear();
         }
+    }
+
+    /**
+     * Saves frames of a GIF as PNGs, each as the whole picture it shows at that point, reading one frame at a time.
+     *
+     * Each frame is read on its own, from a GIF made of its bytes alone, and drawn onto a canvas as in
+     * savePngFrames(), so memory use stays at about the canvas and one frame however long the GIF is. A frame that
+     * covers the whole picture with no transparency doesn't depend on any before it, so the frames before the nearest
+     * such one to a frame wanted are skipped.
+     *
+     * @param string $source The path of the GIF
+     * @param array $gif The GIF, from readGifFrames()
+     * @param string[] $paths Where to save each frame wanted, by its index, in order
+     */
+    private function streamGifFrames(string $source, array $gif, array $paths): void
+    {
+        $canvas = new Imagick();
+        $canvas->newImage($gif['width'], $gif['height'], new ImagickPixel('transparent'), 'png');
+
+        $before = null;
+        $dispose = Imagick::DISPOSE_UNDEFINED;
+        $area = null;
+        $next = 0;
+
+        try {
+            foreach ($paths as $index => $path) {
+                $start = $this->getGifStartIndex($gif, $index);
+
+                if ($start > $next) {
+                    $canvas->clear();
+                    $before?->clear();
+                    $canvas = new Imagick();
+                    $canvas->newImage($gif['width'], $gif['height'], new ImagickPixel('transparent'), 'png');
+                    $before = null;
+                    $dispose = Imagick::DISPOSE_UNDEFINED;
+                    $area = null;
+                    $next = $start;
+                }
+
+                for (; $next <= $index; $next++) {
+                    $frame = $gif['frames'][$next];
+                    $image = new Imagick();
+
+                    try {
+                        $image->readImageBlob($this->readGifSegment($source, $gif, $next, $next));
+                        $this->drawFrame($canvas, $before, $dispose, $area, $image, $frame['dispose'], ['width' => $frame['width'], 'height' => $frame['height'], 'x' => $frame['x'], 'y' => $frame['y']]);
+                    } finally {
+                        $image->clear();
+                    }
+                }
+
+                $canvas->writeImage($path);
+            }
+        } finally {
+            $canvas->clear();
+            $before?->clear();
+        }
+    }
+
+    /**
+     * Draws a frame onto the canvas after the one before it, following how that one said it should be cleared.
+     *
+     * @param Imagick $canvas The picture so far, replaced if a frame is put back to what was before it
+     * @param Imagick|null $before A copy of the canvas from before the last frame, if that one is put back
+     * @param int $dispose What the last frame said to do with its area
+     * @param array|null $area The last frame's `width`, `height`, `x` and `y`
+     * @param Imagick $frame The frame to draw
+     * @param int $frameDispose What this frame says to do with its area before the next is drawn
+     * @param array $frameArea This frame's `width`, `height`, `x` and `y`
+     */
+    private function drawFrame(Imagick &$canvas, ?Imagick &$before, int &$dispose, ?array &$area, Imagick $frame, int $frameDispose, array $frameArea): void
+    {
+        // What the last frame said to do with its area before this is drawn: clear it, or put back the canvas from
+        // before it was drawn
+        if ($dispose === Imagick::DISPOSE_BACKGROUND && $area !== null) {
+            $clear = new Imagick();
+            $clear->newImage($area['width'], $area['height'], new ImagickPixel('transparent'));
+            $canvas->compositeImage($clear, Imagick::COMPOSITE_COPY, $area['x'], $area['y']);
+            $clear->clear();
+        } elseif ($dispose === Imagick::DISPOSE_PREVIOUS && $before !== null) {
+            $canvas->clear();
+            $canvas = $before;
+        }
+
+        $dispose = $frameDispose;
+        $area = $frameArea;
+        $before = $dispose === Imagick::DISPOSE_PREVIOUS ? clone $canvas : null;
+
+        $canvas->compositeImage($frame, Imagick::COMPOSITE_OVER, $area['x'], $area['y']);
     }
 
     /**
