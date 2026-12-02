@@ -528,6 +528,9 @@ abstract class ApiService extends Component
      * one showing, so the frames are rendered here instead. GD only reads the first frame, so it's the only one sent
      * there.
      *
+     * A long or large animation can need more than ImageMagick is allowed to hold, which makes it fail or run for
+     * minutes, so the first frame alone is sent when the animation's frames wouldn't fit, see getFirstFrameBase64().
+     *
      * @param Asset $asset The animated GIF or WebP
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
      * @return string[] The base64 encoded JPGs
@@ -537,73 +540,138 @@ abstract class ApiService extends Component
         $images = Craft::$app->getImages();
         $count = AiAltText::getInstance()->getSettings()->animationFrames;
 
-        /** @var Raster $image */
-        $image = $images->loadImage(ImageTransforms::getLocalImageSource($asset));
-        $imagine = $image->getImagineImage();
-        $total = count($imagine->layers());
-
-        if ($count < 2 || $total < 2) {
-            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
+        if ($count < 2 || !$images->getIsImagick()) {
+            return [$this->getFirstFrameBase64($asset, $transformParams)];
         }
 
-        // Later frames often hold only what changed since the one before, so each is drawn in full first. Imagine's
-        // own coalesce() wraps every frame in a PHP object, which runs out of memory on a long or large animation, so
-        // Imagick is used directly and only the frames sent are copied out of the result.
-        $coalesced = null;
-        $frames = [];
+        $source = ImageTransforms::getLocalImageSource($asset);
+
+        // Pinging reads the frame count and size without decoding any pixels
+        $probe = new Imagick();
 
         try {
-            // Only Imagick reads more than the first frame, so $imagine is its image here
-            $coalesced = $imagine->getImagick()->coalesceImages();
+            $probe->pingImage($source);
+            $total = $probe->getNumberImages();
+            $page = $probe->getImagePage();
+            $bytes = $total * ($page['width'] ?: $probe->getImageWidth()) * ($page['height'] ?: $probe->getImageHeight()) * 4;
+        } finally {
+            $probe->clear();
+        }
 
-            foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
-                // Craft's images can only be loaded from a file
-                $path = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
+        // Every frame is held in full twice, once as read and once coalesced, and ImageMagick gives up when that's more
+        // than its disk limit, which it fills last after memory
+        $limit = Imagick::getResourceLimit(Imagick::RESOURCETYPE_DISK);
 
-                try {
+        if ($total < 2 || ($limit > 0 && $bytes * 2 > $limit)) {
+            if ($total > 1) {
+                Craft::warning("The frames of {$asset->filename} would need about " . round($bytes * 2 / 1048576) . "MB, more than ImageMagick's disk limit of " . round($limit / 1048576) . "MB, sending its first frame only.", __METHOD__);
+            }
+
+            return [$this->getFirstFrameBase64($asset, $transformParams)];
+        }
+
+        $imagick = null;
+        $coalesced = null;
+        $failed = false;
+        $paths = [];
+
+        try {
+            try {
+                $imagick = new Imagick($source);
+                // Later frames often hold only what changed since the one before, so each is drawn in full first.
+                // Imagine's own coalesce() wraps every frame in a PHP object, which runs out of memory on a long or
+                // large animation, so Imagick is used directly and only the frames sent are copied out of the result.
+                $coalesced = $imagick->coalesceImages();
+                $imagick->clear();
+
+                foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
+                    // Craft's images can only be loaded from a file
+                    $path = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
+                    $paths[] = $path;
+
                     $coalesced->setIteratorIndex($index);
                     $layer = $coalesced->getImage();
                     $layer->setImageFormat('png');
                     $layer->writeImage($path);
                     $layer->clear();
-
-                    $frame = $images->loadImage($path);
-                    $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-                    // The first fill found is used for every frame, so the message sent names the fill all of them have
-                    $this->flattenTransparency($frame, $this->transparencyFill);
-                    $frames[] = $this->getJpgBase64($frame, $asset);
-                } finally {
-                    FileHelper::unlink($path);
                 }
+            } catch (ImagickException $e) {
+                // ImageMagick can still run out of memory or disk. The first frame still describes the animation
+                // better than failing, so that's sent instead, once what's held is freed.
+                Craft::warning("Could not render the frames of {$asset->filename}, sending its first frame only: " . $e->getMessage(), __METHOD__);
+                $failed = true;
+            } finally {
+                // Freed before anything is loaded below, as ImageMagick's limits cover everything held at once
+                $coalesced?->clear();
+                $imagick?->clear();
             }
-        } catch (ImagickException $e) {
-            // ImageMagick can run out of memory or disk on a very long or large animation. The first frame still
-            // describes it better than failing, so that's sent instead.
-            Craft::warning("Could not render the frames of {$asset->filename}, sending its first frame only: " . $e->getMessage(), __METHOD__);
 
-            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
+            if ($failed) {
+                return [$this->getFirstFrameBase64($asset, $transformParams)];
+            }
+
+            $frames = [];
+
+            foreach ($paths as $path) {
+                $frame = $images->loadImage($path);
+                $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+                // The first fill found is used for every frame, so the message sent names the fill all of them have
+                $this->flattenTransparency($frame, $this->transparencyFill);
+                $frames[] = $this->getJpgBase64($frame, $asset);
+            }
+
+            return $frames;
         } finally {
-            $coalesced?->clear();
+            foreach ($paths as $path) {
+                FileHelper::unlink($path);
+            }
         }
-
-        return $frames;
     }
 
     /**
      * Renders the first frame of an image as a JPG, scaled to fit $transformParams and with any transparent areas
      * filled by flattenTransparency(), and returns it base64 encoded.
      *
-     * @param Raster $image The loaded image
-     * @param Asset $asset The asset it was loaded from, which names the temporary file
+     * Craft loads every frame of an animation, so on the Imagick driver the first frame is read alone and saved for
+     * Craft to load, which keeps a long or large animation from filling ImageMagick's limits.
+     *
+     * @param Asset $asset The image
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
      * @return string The base64 encoded JPG
      */
-    private function getFirstFrameBase64(Raster $image, Asset $asset, array $transformParams): string
+    private function getFirstFrameBase64(Asset $asset, array $transformParams): string
     {
-        $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-        $this->flattenTransparency($image);
+        $images = Craft::$app->getImages();
+        $source = ImageTransforms::getLocalImageSource($asset);
+        $path = null;
 
-        return $this->getJpgBase64($image, $asset);
+        try {
+            if ($images->getIsImagick()) {
+                $path = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
+                $imagick = new Imagick();
+
+                try {
+                    $imagick->readImage($source . '[0]');
+                    $imagick->setImageFormat('png');
+                    $imagick->writeImage($path);
+                } finally {
+                    $imagick->clear();
+                }
+
+                $source = $path;
+            }
+
+            /** @var Raster $image */
+            $image = $images->loadImage($source);
+            $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+            $this->flattenTransparency($image);
+
+            return $this->getJpgBase64($image, $asset);
+        } finally {
+            if ($path !== null) {
+                FileHelper::unlink($path);
+            }
+        }
     }
 
     /**
