@@ -1,5 +1,9 @@
 # Release Notes for AI Alt Text 6
 
+## 6.0.0-beta.2 - 2026-12-02
+
+- Fixed large animated GIFs failing or holding up the queue when they ran out of memory. GIF frames are now read and rendered one at a time, which reduces memory use for long or high-resolution animations. When an animation exceeds the available memory or its frames cannot be rendered, the plugin falls back to sending the first frame and logs a warning. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/6.x/docs/images.md).
+
 ## 6.0.0-beta.1 - 2026-11-28
 
 This is the first AI Alt Text beta for Craft 6. It carries forward the features from 5.5.0. The changes below describe the upgrade from that release.
