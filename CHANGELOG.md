@@ -1,6 +1,6 @@
 # Release Notes for AI Alt Text
 
-## Unreleased
+## 5.5.1 - 2026-12-02
 
 - Fixed SVGs being skipped where Craft's image driver can't read them, such as on Servd. When **Process SVGs** is on, they're now rendered through Craft's image transforms instead, which works with an image service that renders SVGs. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/images.md).
 
