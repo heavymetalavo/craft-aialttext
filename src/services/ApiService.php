@@ -23,7 +23,6 @@ use ImagickPixel;
 use ImagickPixelException;
 use Intervention\Image\Colors\Rgb\Channels\{Blue, Green, Red};
 use Intervention\Image\Colors\Rgb\Colorspace as RgbColorspace;
-use Intervention\Image\Exceptions\ImageException;
 
 /**
  * Base API Service
@@ -559,6 +558,9 @@ abstract class ApiService
      * one showing, so the frames are rendered here instead. GD only reads the first frame, so it's the only one sent
      * there.
      *
+     * A long or large animation can need more than ImageMagick is allowed to hold, which makes it fail or run for
+     * minutes, so the first frame alone is sent when the animation's frames wouldn't fit, see getFirstFrameBase64().
+     *
      * @param Asset $asset The animated GIF or WebP
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
      * @return string[] The base64 encoded JPGs
@@ -568,59 +570,464 @@ abstract class ApiService
         $images = app(ImagesService::class);
         $count = AiAltText::settings()->animationFrames;
 
-        /** @var Raster $image */
-        $image = $images->loadImage(ImageTransformHelper::getLocalImageSource($asset));
-        $animation = $image->getInterventionImage();
-        $total = count($animation);
-
-        if ($count < 2 || $total < 2) {
-            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
+        if ($count < 2 || !$images->getIsImagick()) {
+            return [$this->getFirstFrameBase64($asset, $transformParams)];
         }
 
-        // Intervention coalesces partial frames on decode. Keep the animation intact while extracting each frame.
-        $frames = [];
+        $source = ImageTransformHelper::getLocalImageSource($asset);
+
+        // ImageMagick holds each pixel as 4 channels of its quantum depth, so 8 bytes in the usual 16-bit build
+        $pixelBytes = 4 * Imagick::getQuantumDepth()['quantumDepthLong'] / 8;
+
+        // The size each frame is held at as stored, which for many animations is only the area that changed. A GIF's
+        // sizes come from reading its structure, see readGifFrames(), and any other format's from pinging it, which
+        // reads each frame's size without decoding any pixels.
+        $gif = $this->readGifFrames($source);
+        $sizes = [];
+
+        if ($gif !== null) {
+            foreach ($gif['frames'] as $frame) {
+                $sizes[] = $frame['width'] * $frame['height'] * $pixelBytes;
+            }
+
+            $canvasBytes = $gif['width'] * $gif['height'] * $pixelBytes;
+        } else {
+            $probe = new Imagick();
+
+            try {
+                $probe->pingImage($source);
+                $page = $probe->getImagePage();
+                $canvasBytes = ($page['width'] ?: $probe->getImageWidth()) * ($page['height'] ?: $probe->getImageHeight()) * $pixelBytes;
+
+                for ($i = 0; $i < $probe->getNumberImages(); $i++) {
+                    $probe->setIteratorIndex($i);
+                    $sizes[] = $probe->getImageWidth() * $probe->getImageHeight() * $pixelBytes;
+                }
+            } finally {
+                $probe->clear();
+            }
+        }
+
+        $total = count($sizes);
+
+        if ($total < 2) {
+            return [$this->getFirstFrameBase64($asset, $transformParams)];
+        }
+
+        // A GIF is streamed, one frame read at a time and drawn onto a canvas, see streamGifFrames(), so only the
+        // canvas, the copy that restores it and the largest frame are held. Any other format is read whole, so every
+        // frame up to the last one wanted is held as well.
+        $indexes = array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1)));
+        $bytes = $gif !== null
+            ? max($sizes) + $canvasBytes * 3
+            : array_sum(array_slice($sizes, 0, max($indexes) + 1)) + $canvasBytes * 2;
+        $budget = $this->getImageMemoryBudget();
+
+        if ($bytes > $budget) {
+            Log::warning("The frames of {$asset->filename} would need about " . round($bytes / 1048576) . "MB, more than the " . round($budget / 1048576) . "MB available to ImageMagick, sending its first frame only.");
+
+            return [$this->getFirstFrameBase64($asset, $transformParams)];
+        }
+
+        $imagick = null;
+        $failed = false;
+        $paths = [];
+
+        // Craft's images can only be loaded from a file
+        foreach ($indexes as $index) {
+            $paths[$index] = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . '.png');
+        }
 
         try {
-            foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
-                // Craft's images can only be loaded from a file
-                $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . '.png');
-                try {
-                    (clone $animation)->removeAnimation($index)->save($path);
-                    $frame = $images->loadImage($path);
-                    $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-                    // The first fill found is used for every frame, so the message sent names the fill all of them have
-                    $this->flattenTransparency($frame, $this->transparencyFill);
-                    $frames[] = $this->getJpgBase64($frame, $asset);
-                } finally {
-                    File::delete($path);
+            try {
+                if ($gif !== null) {
+                    $this->streamGifFrames($source, $gif, $paths);
+                } else {
+                    $imagick = new Imagick($source);
+                    $this->savePngFrames($imagick, $paths);
                 }
+            } catch (ImagickException $e) {
+                // ImageMagick can still run out of memory or disk. The first frame still describes the animation
+                // better than failing, so that's sent instead, once what's held is freed.
+                Log::warning("Could not render the frames of {$asset->filename}, sending its first frame only: " . $e->getMessage());
+                $failed = true;
+            } finally {
+                // Freed before anything is loaded below, as ImageMagick's limits cover everything held at once
+                $imagick?->clear();
             }
-        } catch (ImageException|ImagickException $e) {
-            // ImageMagick can run out of memory or disk on a very long or large animation. The first frame still
-            // describes it better than failing, so that's sent instead.
-            Log::warning("Could not render the frames of {$asset->filename}, sending its first frame only: " . $e->getMessage());
 
-            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
+            if ($failed) {
+                return [$this->getFirstFrameBase64($asset, $transformParams)];
+            }
+
+            $frames = [];
+
+            foreach ($paths as $path) {
+                $frame = $images->loadImage($path);
+                $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+                // The first fill found is used for every frame, so the message sent names the fill all of them have
+                $this->flattenTransparency($frame, $this->transparencyFill);
+                $frames[] = $this->getJpgBase64($frame, $asset);
+            }
+
+            return $frames;
+        } finally {
+            foreach ($paths as $path) {
+                File::delete($path);
+            }
+        }
+    }
+
+    /**
+     * Reads the structure of a GIF: its size and the byte range, size, position, and way of being cleared of each
+     * frame. Only the blocks' headers are read, skipping over the compressed pixels, so a large GIF costs little.
+     *
+     * @param string $source The path of the file
+     * @return array|null The GIF's `header` (everything before its first frame), `width`, `height` and `frames`, each
+     * with `start` and `end` offsets, `x`, `y`, `width`, `height`, `dispose` and `transparent`, or null if the file
+     * isn't a GIF that could be read to its end
+     */
+    private function readGifFrames(string $source): ?array
+    {
+        $stream = @fopen($source, 'rb');
+
+        if ($stream === false) {
+            return null;
         }
 
-        return $frames;
+        try {
+            $header = (string)fread($stream, 13);
+
+            if (strlen($header) < 13 || !in_array(substr($header, 0, 6), ['GIF87a', 'GIF89a'], true)) {
+                return null;
+            }
+
+            // A colour table follows if the top bit of the flags is set, 3 bytes for each of its 2^(n + 1) colours
+            if (ord($header[10]) & 0x80) {
+                $table = (string)fread($stream, 3 * (1 << ((ord($header[10]) & 7) + 1)));
+                $header .= $table;
+            }
+
+            $canvas = unpack('vwidth/vheight', substr($header, 6, 4));
+            $frames = [];
+            $start = strlen($header);
+            $dispose = 0;
+            $transparent = false;
+
+            while (($block = fgetc($stream)) !== false && $block !== ';') {
+                if ($block === '!') {
+                    $label = fgetc($stream);
+
+                    if ($label === "\xF9") {
+                        // The Graphic Control Extension sets how the next frame is cleared and whether it has transparency
+                        $control = (string)fread($stream, 6);
+
+                        if (strlen($control) < 6) {
+                            return null;
+                        }
+
+                        $dispose = (ord($control[1]) >> 2) & 7;
+                        $transparent = (bool)(ord($control[1]) & 1);
+                    } elseif ($label === false || !$this->skipGifBlocks($stream)) {
+                        return null;
+                    }
+                } elseif ($block === ',') {
+                    $descriptor = (string)fread($stream, 9);
+
+                    if (strlen($descriptor) < 9) {
+                        return null;
+                    }
+
+                    $area = unpack('vx/vy/vwidth/vheight', $descriptor);
+
+                    // This frame's own colour table, then the size its pixels are compressed with
+                    if (ord($descriptor[8]) & 0x80) {
+                        fseek($stream, 3 * (1 << ((ord($descriptor[8]) & 7) + 1)), SEEK_CUR);
+                    }
+
+                    if (fgetc($stream) === false || !$this->skipGifBlocks($stream)) {
+                        return null;
+                    }
+
+                    $end = ftell($stream);
+                    $frames[] = $area + ['start' => $start, 'end' => $end, 'dispose' => $dispose, 'transparent' => $transparent];
+                    $start = $end;
+                    $dispose = 0;
+                    $transparent = false;
+                } else {
+                    return null;
+                }
+            }
+
+            return $frames ? $canvas + ['header' => $header, 'frames' => $frames] : null;
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    /**
+     * Skips the data blocks that follow a GIF block's header, each a length byte then that many bytes, until one of length 0.
+     *
+     * @param resource $stream The GIF
+     * @return bool Whether the end of the blocks was found
+     */
+    private function skipGifBlocks($stream): bool
+    {
+        while (($length = fgetc($stream)) !== false) {
+            if ($length === "\0") {
+                return true;
+            }
+
+            fseek($stream, ord($length), SEEK_CUR);
+        }
+
+        return false;
+    }
+
+    /**
+     * The first frame to read to get a frame of a GIF as it looks: the nearest one at or before it that covers the
+     * whole picture, has no transparency, and isn't put back to what was before it, as it needs no frame before it to
+     * look right. Otherwise the first frame of the GIF.
+     *
+     * @param array $gif The GIF, from readGifFrames()
+     * @param int $index The index of the frame wanted
+     * @return int The index of the frame to start from
+     */
+    private function getGifStartIndex(array $gif, int $index): int
+    {
+        for ($i = $index; $i > 0; $i--) {
+            $frame = $gif['frames'][$i];
+
+            if ($frame['x'] === 0 && $frame['y'] === 0 && $frame['width'] === $gif['width'] && $frame['height'] === $gif['height'] && !$frame['transparent'] && $frame['dispose'] !== 3) {
+                return $i;
+            }
+        }
+
+        return 0;
+    }
+
+    /**
+     * A GIF of just some of another's frames, made by copying their bytes as they are, without decoding any pixels.
+     *
+     * @param string $source The path of the GIF
+     * @param array $gif The GIF, from readGifFrames()
+     * @param int $start The index of the first frame to copy
+     * @param int $end The index of the last frame to copy
+     * @return string The GIF's bytes
+     */
+    private function readGifSegment(string $source, array $gif, int $start, int $end): string
+    {
+        $stream = fopen($source, 'rb');
+
+        try {
+            $from = $gif['frames'][$start]['start'];
+            fseek($stream, $from);
+
+            return $gif['header'] . fread($stream, $gif['frames'][$end]['end'] - $from) . ';';
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    /**
+     * Saves frames of an animation as PNGs, each as the whole picture it shows at that point.
+     *
+     * Later frames of a GIF or WebP often hold only what changed since the one before, so each is drawn onto a canvas
+     * after the one before it, following how that frame says it should be cleared. This is what Imagick's
+     * coalesceImages() does, but that holds a full copy of every frame at once, which runs out of memory on a long or
+     * large animation. Here only the canvas is held, and a copy of it when a frame is to be restored.
+     *
+     * @param Imagick $animation The animation, with all of its frames read
+     * @param string[] $paths Where to save each frame wanted, by its index, in order
+     */
+    private function savePngFrames(Imagick $animation, array $paths): void
+    {
+        $page = $animation->getImagePage();
+        $canvas = new Imagick();
+        $canvas->newImage($page['width'] ?: $animation->getImageWidth(), $page['height'] ?: $animation->getImageHeight(), new ImagickPixel('transparent'), 'png');
+
+        $before = null;
+        $dispose = Imagick::DISPOSE_UNDEFINED;
+        $area = null;
+
+        try {
+            for ($i = 0; $i <= max(array_keys($paths)); $i++) {
+                $animation->setIteratorIndex($i);
+
+                $page = $animation->getImagePage();
+                $this->drawFrame($canvas, $before, $dispose, $area, $animation, $animation->getImageDispose(), ['width' => $animation->getImageWidth(), 'height' => $animation->getImageHeight(), 'x' => $page['x'], 'y' => $page['y']]);
+
+                if (isset($paths[$i])) {
+                    $canvas->writeImage($paths[$i]);
+                }
+            }
+        } finally {
+            $canvas->clear();
+            $before?->clear();
+        }
+    }
+
+    /**
+     * Saves frames of a GIF as PNGs, each as the whole picture it shows at that point, reading one frame at a time.
+     *
+     * Each frame is read on its own, from a GIF made of its bytes alone, and drawn onto a canvas as in
+     * savePngFrames(), so memory use stays at about the canvas and one frame however long the GIF is. A frame that
+     * covers the whole picture with no transparency doesn't depend on any before it, so the frames before the nearest
+     * such one to a frame wanted are skipped.
+     *
+     * @param string $source The path of the GIF
+     * @param array $gif The GIF, from readGifFrames()
+     * @param string[] $paths Where to save each frame wanted, by its index, in order
+     */
+    private function streamGifFrames(string $source, array $gif, array $paths): void
+    {
+        $canvas = new Imagick();
+        $canvas->newImage($gif['width'], $gif['height'], new ImagickPixel('transparent'), 'png');
+
+        $before = null;
+        $dispose = Imagick::DISPOSE_UNDEFINED;
+        $area = null;
+        $next = 0;
+
+        try {
+            foreach ($paths as $index => $path) {
+                $start = $this->getGifStartIndex($gif, $index);
+
+                if ($start > $next) {
+                    $canvas->clear();
+                    $before?->clear();
+                    $canvas = new Imagick();
+                    $canvas->newImage($gif['width'], $gif['height'], new ImagickPixel('transparent'), 'png');
+                    $before = null;
+                    $dispose = Imagick::DISPOSE_UNDEFINED;
+                    $area = null;
+                    $next = $start;
+                }
+
+                for (; $next <= $index; $next++) {
+                    $frame = $gif['frames'][$next];
+                    $image = new Imagick();
+
+                    try {
+                        $image->readImageBlob($this->readGifSegment($source, $gif, $next, $next));
+                        $this->drawFrame($canvas, $before, $dispose, $area, $image, $frame['dispose'], ['width' => $frame['width'], 'height' => $frame['height'], 'x' => $frame['x'], 'y' => $frame['y']]);
+                    } finally {
+                        $image->clear();
+                    }
+                }
+
+                $canvas->writeImage($path);
+            }
+        } finally {
+            $canvas->clear();
+            $before?->clear();
+        }
+    }
+
+    /**
+     * Draws a frame onto the canvas after the one before it, following how that one said it should be cleared.
+     *
+     * @param Imagick $canvas The picture so far, replaced if a frame is put back to what was before it
+     * @param Imagick|null $before A copy of the canvas from before the last frame, if that one is put back
+     * @param int $dispose What the last frame said to do with its area
+     * @param array|null $area The last frame's `width`, `height`, `x` and `y`
+     * @param Imagick $frame The frame to draw
+     * @param int $frameDispose What this frame says to do with its area before the next is drawn
+     * @param array $frameArea This frame's `width`, `height`, `x` and `y`
+     */
+    private function drawFrame(Imagick &$canvas, ?Imagick &$before, int &$dispose, ?array &$area, Imagick $frame, int $frameDispose, array $frameArea): void
+    {
+        // What the last frame said to do with its area before this is drawn: clear it, or put back the canvas from
+        // before it was drawn
+        if ($dispose === Imagick::DISPOSE_BACKGROUND && $area !== null) {
+            $clear = new Imagick();
+            $clear->newImage($area['width'], $area['height'], new ImagickPixel('transparent'));
+            $canvas->compositeImage($clear, Imagick::COMPOSITE_COPY, $area['x'], $area['y']);
+            $clear->clear();
+        } elseif ($dispose === Imagick::DISPOSE_PREVIOUS && $before !== null) {
+            $canvas->clear();
+            $canvas = $before;
+        }
+
+        $dispose = $frameDispose;
+        $area = $frameArea;
+        $before = $dispose === Imagick::DISPOSE_PREVIOUS ? clone $canvas : null;
+
+        $canvas->compositeImage($frame, Imagick::COMPOSITE_OVER, $area['x'], $area['y']);
+    }
+
+    /**
+     * How many bytes of images ImageMagick can safely hold at once: 40% of the container's memory limit if it has one,
+     * as the host kills the process outright when it's exceeded, and never more than ImageMagick's own disk limit,
+     * which it fills last and then gives up at. With neither known, 1GB.
+     *
+     * @return int The number of bytes
+     */
+    private function getImageMemoryBudget(): int
+    {
+        $budget = 1073741824;
+        $limits = [Imagick::getResourceLimit(Imagick::RESOURCETYPE_DISK)];
+
+        // The memory limit of the container, from cgroup v2 or v1. It reads "max", or a huge number, when there isn't one.
+        foreach (['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'] as $file) {
+            $value = is_readable($file) ? trim((string)file_get_contents($file)) : '';
+
+            if (ctype_digit($value) && (int)$value < 68719476736) {
+                $limits[] = (int)($value * 0.4);
+                break;
+            }
+        }
+
+        // getResourceLimit() returns a float, which is huge when ImageMagick has no limit
+        $limits = array_filter($limits, fn($limit) => $limit > 0);
+
+        return $limits ? (int)min($limits) : $budget;
     }
 
     /**
      * Renders the first frame of an image as a JPG, scaled to fit $transformParams and with any transparent areas
      * filled by flattenTransparency(), and returns it base64 encoded.
      *
-     * @param Raster $image The loaded image
-     * @param Asset $asset The asset it was loaded from, which names the temporary file
+     * Craft loads every frame of an animation, so on the Imagick driver the first frame is read alone and saved for
+     * Craft to load, which keeps a long or large animation from filling ImageMagick's limits.
+     *
+     * @param Asset $asset The image
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
      * @return string The base64 encoded JPG
      */
-    private function getFirstFrameBase64(Raster $image, Asset $asset, array $transformParams): string
+    private function getFirstFrameBase64(Asset $asset, array $transformParams): string
     {
-        $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-        $this->flattenTransparency($image);
+        $images = app(ImagesService::class);
+        $source = ImageTransformHelper::getLocalImageSource($asset);
+        $path = null;
 
-        return $this->getJpgBase64($image, $asset);
+        try {
+            if ($images->getIsImagick()) {
+                $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . '.png');
+                $imagick = new Imagick();
+
+                try {
+                    $imagick->readImage($source . '[0]');
+                    $imagick->setImageFormat('png');
+                    $imagick->writeImage($path);
+                } finally {
+                    $imagick->clear();
+                }
+
+                $source = $path;
+            }
+
+            /** @var Raster $image */
+            $image = $images->loadImage($source);
+            $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+            $this->flattenTransparency($image);
+
+            return $this->getJpgBase64($image, $asset);
+        } finally {
+            if ($path !== null) {
+                File::delete($path);
+            }
+        }
     }
 
     /**
