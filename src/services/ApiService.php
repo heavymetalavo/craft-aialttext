@@ -558,13 +558,12 @@ abstract class ApiService extends Component
             $probe->clear();
         }
 
-        // Every frame is held in full twice, once as read and once coalesced, and ImageMagick gives up when that's more
-        // than its disk limit, which it fills last after memory
-        $limit = Imagick::getResourceLimit(Imagick::RESOURCETYPE_DISK);
+        // Every frame is held in full twice, once as read and once coalesced
+        $budget = $this->getImageMemoryBudget();
 
-        if ($total < 2 || ($limit > 0 && $bytes * 2 > $limit)) {
+        if ($total < 2 || $bytes * 2 > $budget) {
             if ($total > 1) {
-                Craft::warning("The frames of {$asset->filename} would need about " . round($bytes * 2 / 1048576) . "MB, more than ImageMagick's disk limit of " . round($limit / 1048576) . "MB, sending its first frame only.", __METHOD__);
+                Craft::warning("The frames of {$asset->filename} would need about " . round($bytes * 2 / 1048576) . "MB, more than the " . round($budget / 1048576) . "MB available to ImageMagick, sending its first frame only.", __METHOD__);
             }
 
             return [$this->getFirstFrameBase64($asset, $transformParams)];
@@ -626,6 +625,34 @@ abstract class ApiService extends Component
                 FileHelper::unlink($path);
             }
         }
+    }
+
+    /**
+     * How many bytes of images ImageMagick can safely hold at once: 40% of the container's memory limit if it has one,
+     * as the host kills the process outright when it's exceeded, and never more than ImageMagick's own disk limit,
+     * which it fills last and then gives up at. With neither known, 1GB.
+     *
+     * @return int The number of bytes
+     */
+    private function getImageMemoryBudget(): int
+    {
+        $budget = 1073741824;
+        $limits = [Imagick::getResourceLimit(Imagick::RESOURCETYPE_DISK)];
+
+        // The memory limit of the container, from cgroup v2 or v1. It reads "max", or a huge number, when there isn't one.
+        foreach (['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'] as $file) {
+            $value = is_readable($file) ? trim((string)file_get_contents($file)) : '';
+
+            if (ctype_digit($value) && (int)$value < 68719476736) {
+                $limits[] = (int)($value * 0.4);
+                break;
+            }
+        }
+
+        // getResourceLimit() returns a float, which is huge when ImageMagick has no limit
+        $limits = array_filter($limits, fn($limit) => $limit > 0);
+
+        return $limits ? (int)min($limits) : $budget;
     }
 
     /**
