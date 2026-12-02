@@ -37,10 +37,11 @@ class AiAltTextService extends Component
      * @param bool $skipExistingJobCheck Whether to skip the check for existing jobs (useful for bulk operations)
      * @param bool $skipSaveTranslatedResultsToEachSiteSetting Whether to only do the current site's group, whatever the setting
      * @param array|null $existingJobs Queue job info to check against, so bulk callers can fetch it once instead of per asset
+     * @param bool $missingOnly Whether to preserve existing alt text in the target sites
      * @return bool Whether anything was generated or queued, false if the asset was skipped, e.g. because it's excluded
      * @throws Exception
      */
-    public function createJob(Asset $asset, $saveCurrentSiteOffQueue = false, $currentSiteId = null, $skipExistingJobCheck = false, $skipSaveTranslatedResultsToEachSiteSetting = false, ?array $existingJobs = null): bool
+    public function createJob(Asset $asset, $saveCurrentSiteOffQueue = false, $currentSiteId = null, $skipExistingJobCheck = false, $skipSaveTranslatedResultsToEachSiteSetting = false, ?array $existingJobs = null, bool $missingOnly = false): bool
     {
         // Whatever started this, an excluded asset gets no alt text
         if (($reason = $this->exclusionReason($asset)) !== null) {
@@ -96,7 +97,7 @@ class AiAltTextService extends Component
 
         // Check if we need to save the current site off queue
         if ($saveCurrentSiteOffQueue) {
-            $this->generateAltText($asset, $assetSiteId, $sharedSiteIds);
+            $this->generateAltText($asset, $assetSiteId, $sharedSiteIds, $missingOnly);
     
             if (!$saveTranslatedResultsToEachSite) {
                 return true;
@@ -113,6 +114,7 @@ class AiAltTextService extends Component
                 'assetId' => $asset->id,
                 'siteId' => $assetSiteId,
                 'sharedSiteIds' => $sharedSiteIds,
+                'missingOnly' => $missingOnly,
             ]));
         }
 
@@ -137,6 +139,7 @@ class AiAltTextService extends Component
                 'assetId' => $asset->id,
                 'siteId' => $siteId,
                 'sharedSiteIds' => $siteIds,
+                'missingOnly' => $missingOnly,
             ]));
         }
 
@@ -168,24 +171,8 @@ class AiAltTextService extends Component
 
         $siteIds = $this->siteIdsBySharedAltText($asset)[$this->sharedAltTextKey($asset)];
 
-        if (!$includeExisting) {
-            $siteAssets = ArrayHelper::index(Asset::find()->id($asset->id)->siteId($siteIds)->all(), 'siteId');
-            // In site order, so the alt text copied is the first site's that has some
-            $existingAltText = ArrayHelper::firstValue(array_filter(array_map(fn(int $siteId) => $siteAssets[$siteId]->alt ?? null, $siteIds)));
-
-            if ($existingAltText !== null) {
-                foreach ($siteAssets as $siteAsset) {
-                    if (empty($siteAsset->alt)) {
-                        $siteAsset->alt = $existingAltText;
-
-                        if (!Craft::$app->elements->saveElement($siteAsset, true, false)) {
-                            throw new Exception("Failed to copy alt text for asset: {$siteAsset->filename} (site {$siteAsset->siteId})");
-                        }
-                    }
-                }
-
-                return 'copied';
-            }
+        if (!$includeExisting && $this->fillMissingAltText($asset, $siteIds) !== null) {
+            return 'copied';
         }
 
         if ($allSites && $siteIds[0] !== $asset->siteId) {
@@ -193,7 +180,7 @@ class AiAltTextService extends Component
         }
 
         // The caller has already chosen the sites, so skip the saveTranslatedResultsToEachSite fan-out
-        return $this->createJob($asset, false, $asset->siteId, false, true, $existingJobs) ? 'queued' : 'skipped';
+        return $this->createJob($asset, false, $asset->siteId, false, true, $existingJobs, !$includeExisting) ? 'queued' : 'skipped';
     }
 
     /**
@@ -604,23 +591,67 @@ class AiAltTextService extends Component
     }
 
     /**
-     * Generates alt text for an asset using AI.
-     *
-     * This method:
-     * - Validates the asset
-     * - Generates alt text using the OpenAI service
-     * - Returns the generated alt text
+     * Copies the first existing alt text in site order, or uses the generated fallback.
+     * Locks the stored values until the missing sites are saved to protect concurrent edits.
+     */
+    private function fillMissingAltText(Asset $asset, array $siteIds, ?string $fallback = null): ?string
+    {
+        return Craft::$app->getDb()->transaction(function() use ($asset, $siteIds, $fallback): ?string {
+            $query = (new Query())->select(['siteId', 'alt'])->from(Table::ASSETS_SITES)
+                ->where(['assetId' => $asset->id, 'siteId' => $siteIds])->orderBy('siteId');
+            $db = Craft::$app->getDb();
+            [$sql, $params] = $db->getQueryBuilder()->build($query);
+            $rows = $db->createCommand($sql . ' FOR UPDATE', $params)->queryAll();
+            $storedAlt = array_column($rows, 'alt', 'siteId');
+            $altText = $fallback;
+
+            foreach ($siteIds as $siteId) {
+                if (($storedAlt[$siteId] ?? '') !== '') {
+                    $altText = $storedAlt[$siteId];
+                    break;
+                }
+            }
+
+            if ($altText === null) {
+                return null;
+            }
+
+            foreach (Asset::find()->id($asset->id)->siteId($siteIds)->all() as $siteAsset) {
+                if (($storedAlt[$siteAsset->siteId] ?? '') !== '') {
+                    continue;
+                }
+
+                $siteAsset->alt = $altText;
+
+                if (!Craft::$app->elements->saveElement($siteAsset, true, false)) {
+                    throw new Exception("Failed to save alt text for asset: {$siteAsset->filename} (site {$siteAsset->siteId})");
+                }
+            }
+
+            return $altText;
+        });
+    }
+
+    /**
+     * Generates alt text using the configured provider and saves it to the sites that share it.
      *
      * @param Asset $asset The asset to generate alt text for
      * @param int|null $siteId The site ID
      * @param int[] $sharedSiteIds Other sites that share the site's alt text, saved with the same result
-     * @return string The generated alt text
+     * @param bool $missingOnly Whether to preserve existing alt text and copy it to missing sites
+     * @return string The generated or existing alt text
      * @throws Exception If the asset is invalid or alt text generation fails
      */
-    public function generateAltText(Asset $asset, ?int $siteId = null, array $sharedSiteIds = []): string
+    public function generateAltText(Asset $asset, ?int $siteId = null, array $sharedSiteIds = [], bool $missingOnly = false): string
     {
         if ($asset->kind !== Asset::KIND_IMAGE) {
             throw new Exception('Asset must be an image');
+        }
+
+        $siteIds = [$siteId ?? $asset->siteId, ...$sharedSiteIds];
+
+        if ($missingOnly && ($existingAlt = $this->fillMissingAltText($asset, $siteIds)) !== null) {
+            return $existingAlt;
         }
 
         $error = $this->getConfigurationError();
@@ -631,8 +662,12 @@ class AiAltTextService extends Component
 
         $altText = $this->getProviderService()->generateAltText($asset, $siteId);
 
-        if (empty($altText)) {
+        if ($altText === '') {
             throw new Exception('Empty alt text generated for asset: ' . $asset->filename);
+        }
+
+        if ($missingOnly) {
+            return $this->fillMissingAltText($asset, $siteIds, $altText);
         }
 
         // The site and the sites sharing its alt text are saved in one transaction, so if any save

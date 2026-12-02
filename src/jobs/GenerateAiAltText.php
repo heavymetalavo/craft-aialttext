@@ -24,6 +24,8 @@ class GenerateAiAltText extends BaseJob
      */
     public array $sharedSiteIds = [];
 
+    public bool $missingOnly = false;
+
     /**
      * @var int How many times this asset's job has been put back in the queue after hitting a rate limit
      */
@@ -65,7 +67,7 @@ class GenerateAiAltText extends BaseJob
 
         try {
             // Generates the alt text and saves the asset, or throws
-            $altText = $service->generateAltText($asset, $this->siteId, $this->sharedSiteIds);
+            $altText = $service->generateAltText($asset, $this->siteId, $this->sharedSiteIds, $this->missingOnly);
         } catch (Throwable $e) {
             $rateLimit = RateLimitException::find($e);
 
@@ -82,7 +84,7 @@ class GenerateAiAltText extends BaseJob
             return;
         }
 
-        Craft::info("Successfully generated alt text for asset $this->assetId: " . $altText, __METHOD__);
+        Craft::info("Resolved alt text for asset $this->assetId: " . $altText, __METHOD__);
     }
 
     /**
@@ -97,6 +99,7 @@ class GenerateAiAltText extends BaseJob
             'siteId' => $this->siteId,
             'sharedSiteIds' => $this->sharedSiteIds,
             'rateLimitRetries' => $rateLimitRetries,
+            'missingOnly' => $this->missingOnly,
         ]));
     }
 
