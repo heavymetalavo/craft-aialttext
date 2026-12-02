@@ -1,5 +1,10 @@
 # Release Notes for AI Alt Text
 
+## 5.5.2 - 2026-12-02
+
+- Fixed large animated GIFs failing or hanging the queue by running out of memory. The frames sent are now read straight from the file, without loading the rest of the GIF into memory, so even a long or high-resolution one fits on a small server. A file that exceeds memory resources is sent as its first frame, with a warning in the log, rather than failing. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/images.md).
+- Fixed animated GIFs failing with "image/gif but appears JPEG" errors, as their frames are now correctly sent as JPEGs.
+
 ## 5.5.1 - 2026-12-02
 
 - Fixed SVGs being skipped where Craft's image driver can't read them, such as on Servd. When **Process SVGs** is on, they're now rendered through Craft's image transforms instead, which works with an image service that renders SVGs. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/images.md).
