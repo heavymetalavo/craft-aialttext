@@ -18,10 +18,12 @@ use GuzzleHttp\Exception\GuzzleException;
 use heavymetalavo\craftaialttext\AiAltText;
 use Illuminate\Support\Facades\Log;
 use Imagick;
+use ImagickException;
 use ImagickPixel;
 use ImagickPixelException;
 use Intervention\Image\Colors\Rgb\Channels\{Blue, Green, Red};
 use Intervention\Image\Colors\Rgb\Colorspace as RgbColorspace;
+use Intervention\Image\Exceptions\ImageException;
 
 /**
  * Base API Service
@@ -572,31 +574,53 @@ abstract class ApiService
         $total = count($animation);
 
         if ($count < 2 || $total < 2) {
-            $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-            $this->flattenTransparency($image);
-
-            return [$this->getJpgBase64($image, $asset)];
+            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
         }
 
         // Intervention coalesces partial frames on decode. Keep the animation intact while extracting each frame.
         $frames = [];
 
-        foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
-            // Craft's images can only be loaded from a file
-            $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . '.png');
-            try {
-                (clone $animation)->removeAnimation($index)->save($path);
-                $frame = $images->loadImage($path);
-                $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-                // The first fill found is used for every frame, so the message sent names the fill all of them have
-                $this->flattenTransparency($frame, $this->transparencyFill);
-                $frames[] = $this->getJpgBase64($frame, $asset);
-            } finally {
-                File::delete($path);
+        try {
+            foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
+                // Craft's images can only be loaded from a file
+                $path = Path::temp() . DIRECTORY_SEPARATOR . File::uniqueName($asset->getFilename(false) . '.png');
+                try {
+                    (clone $animation)->removeAnimation($index)->save($path);
+                    $frame = $images->loadImage($path);
+                    $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+                    // The first fill found is used for every frame, so the message sent names the fill all of them have
+                    $this->flattenTransparency($frame, $this->transparencyFill);
+                    $frames[] = $this->getJpgBase64($frame, $asset);
+                } finally {
+                    File::delete($path);
+                }
             }
+        } catch (ImageException|ImagickException $e) {
+            // ImageMagick can run out of memory or disk on a very long or large animation. The first frame still
+            // describes it better than failing, so that's sent instead.
+            Log::warning("Could not render the frames of {$asset->filename}, sending its first frame only: " . $e->getMessage());
+
+            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
         }
 
         return $frames;
+    }
+
+    /**
+     * Renders the first frame of an image as a JPG, scaled to fit $transformParams and with any transparent areas
+     * filled by flattenTransparency(), and returns it base64 encoded.
+     *
+     * @param Raster $image The loaded image
+     * @param Asset $asset The asset it was loaded from, which names the temporary file
+     * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
+     * @return string The base64 encoded JPG
+     */
+    private function getFirstFrameBase64(Raster $image, Asset $asset, array $transformParams): string
+    {
+        $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+        $this->flattenTransparency($image);
+
+        return $this->getJpgBase64($image, $asset);
     }
 
     /**
