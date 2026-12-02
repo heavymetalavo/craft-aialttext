@@ -81,9 +81,9 @@ class AiAltTextService extends Component
             return false;
         }
 
-        // Skip SVG assets if SVG processing is off, or Craft's image driver can't read them
+        // Skip SVG assets if SVG processing is off
         if ($this->isSvg($asset) && !$this->canProcessSvgs()) {
-            Craft::debug("Skipping alt text generation for SVG asset {$asset->id} because SVG processing is off or Craft's image driver can't read SVGs.", __METHOD__);
+            Craft::debug("Skipping alt text generation for SVG asset {$asset->id} because SVG processing is off.", __METHOD__);
             return false;
         }
 
@@ -676,12 +676,12 @@ class AiAltTextService extends Component
     }
 
     /**
-     * Whether SVGs get alt text: the Process SVGs setting is on and Craft's image driver can read SVGs, see
-     * canReadSvgs().
+     * Whether SVGs get alt text: the Process SVGs setting is on. They're rendered by Craft's image driver where it can
+     * read SVGs (see canReadSvgs()), otherwise through Craft's image transforms, see ApiService::getSvgBase64().
      */
     public function canProcessSvgs(): bool
     {
-        return AiAltText::getInstance()->getSettings()->processSvgs && $this->canReadSvgs();
+        return AiAltText::getInstance()->getSettings()->processSvgs;
     }
 
     /**

@@ -114,7 +114,7 @@ return [
         // Generate alt text when an image is uploaded or its file is replaced.
         //'generateForNewAssets' => true,
 
-        // Generate alt text for SVGs, which needs Craft's Imagick image driver.
+        // Generate alt text for SVGs. They're rendered by Craft's image driver where it can read SVGs, otherwise through Craft's image transforms.
         //'processSvgs' => false,
 
         // How many frames of an animated GIF or WebP to send, evenly spaced. The settings page allows 1 to 20; this file

@@ -18,6 +18,7 @@ use Imagine\Image\{Box, Point};
 use Imagick;
 use ImagickPixel;
 use ImagickPixelException;
+use Throwable;
 
 /**
  * Base API Service
@@ -315,9 +316,8 @@ abstract class ApiService extends Component
     /**
      * Validates if the asset is an accepted image format natively.
      *
-     * SVGs are only checked against the Process SVGs setting and Craft's image driver (see canProcessSvgs()). The plugin
-     * renders them itself (see getSvgBase64()), not through Craft's transforms, so Craft's `transformSvgs` setting
-     * doesn't apply.
+     * SVGs are only checked against the Process SVGs setting (see canProcessSvgs()). The plugin renders them itself
+     * where Craft's image driver can read SVGs, otherwise through Craft's image transforms, see getSvgBase64().
      *
      * @param Asset $asset The asset to validate
      * @throws Exception If the asset format is invalid or fundamentally unsupported
@@ -327,7 +327,7 @@ abstract class ApiService extends Component
         $mimeType = $asset->getMimeType();
 
         if ($mimeType === 'image/svg+xml' && !AiAltText::getInstance()->aiAltTextService->canProcessSvgs()) {
-            Craft::info("Skipping SVG asset (processSvgs off, or Craft's image driver can't read SVGs): $asset->filename", __METHOD__);
+            Craft::info("Skipping SVG asset (processSvgs off): $asset->filename", __METHOD__);
             return false;
         }
 
@@ -679,37 +679,48 @@ abstract class ApiService extends Component
      * onto white, which hides white artwork, so here they're drawn onto transparent and filled by flattenTransparency().
      * Rendering it here also works for SVGs on volumes without public URLs, whose transforms Craft can't hand over.
      *
+     * Where Craft's image driver can't read SVGs, the SVG is rendered through Craft's image transforms instead, see
+     * downloadTransformedSvg(), which works when they're handled by an image service that renders SVGs.
+     *
      * @param Asset $asset The SVG
      * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
      * @return string The base64 encoded WebP or PNG
+     * @throws Exception If the image transform doesn't return an image
      */
     protected function getSvgBase64(Asset $asset, array $transformParams): string
     {
         $images = Craft::$app->getImages();
-        $svg = $asset->getContents();
-
-        // Only Imagick reaches here, as SVGs are skipped on GD, see canProcessSvgs()
-        if (!$this->canRenderSvgGradients()) {
-            $svg = $this->flattenSvgGradients($svg);
-        }
 
         // Craft's image classes load from files, so the SVG and the PNG drawn from it go in uniquely named temp
         // files, deleted at the end
         $path = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false));
-        FileHelper::writeToFile("$path.svg", $svg);
         $format = $this->convertedFormat();
 
         try {
             // Rendered at the provider's size limit if the SVG is larger, otherwise at 1000px, as Craft's transforms do
             $size = max($transformParams['width'] ?? 0, $transformParams['height'] ?? 0) ?: 1000;
 
-            // Craft's Svg sets the SVG's width and height to $size, still as SVG code, then Imagick draws it with the
-            // server's SVG renderer. It's drawn onto transparent, as Craft's own drawing uses white, which hides white
-            // artwork, and saved as png32, a PNG that keeps the transparency for flattenTransparency() to fill.
-            $imagick = new Imagick();
-            $imagick->setBackgroundColor(new ImagickPixel('transparent'));
-            $imagick->readImageBlob($images->loadImage("$path.svg")->scaleToFit($size, $size)->getSvgString());
-            $imagick->writeImage("png32:$path.png");
+            // Checked where it runs, as a queue runner's image driver may differ from the web server's
+            if (!AiAltText::getInstance()->aiAltTextService->canReadSvgs()) {
+                $this->downloadTransformedSvg($asset, $size, "$path.png");
+            } else {
+                $svg = $asset->getContents();
+
+                if (!$this->canRenderSvgGradients()) {
+                    $svg = $this->flattenSvgGradients($svg);
+                }
+
+                FileHelper::writeToFile("$path.svg", $svg);
+
+                // Craft's Svg sets the SVG's width and height to $size, still as SVG code, then Imagick draws it with
+                // the server's SVG renderer. It's drawn onto transparent, as Craft's own drawing uses white, which hides
+                // white artwork, and saved as png32, a PNG that keeps the transparency for flattenTransparency() to fill.
+                $imagick = new Imagick();
+                $imagick->setBackgroundColor(new ImagickPixel('transparent'));
+                $imagick->readImageBlob($images->loadImage("$path.svg")->scaleToFit($size, $size)->getSvgString());
+                $imagick->writeImage("png32:$path.png");
+            }
+
             $image = $images->loadImage("$path.png");
 
             $this->flattenTransparency($image);
@@ -720,6 +731,47 @@ abstract class ApiService extends Component
             FileHelper::unlink("$path.svg");
             FileHelper::unlink("$path.png");
             FileHelper::unlink("$path.converted.$format");
+        }
+    }
+
+    /**
+     * Downloads an SVG rendered as a PNG through Craft's image transforms, for where Craft's image driver can't read
+     * SVGs. This works when the transforms are handled by an image service that renders SVGs, such as an image CDN with
+     * SVG transforms on. It's fetched here rather than sent to the provider, so its transparency can be filled like a
+     * local render's.
+     *
+     * @param Asset $asset The SVG
+     * @param int $size The longest edge to render at
+     * @param string $file Where to save the PNG
+     * @throws Exception If the transform doesn't return an image
+     */
+    protected function downloadTransformedSvg(Asset $asset, int $size, string $file): void
+    {
+        $error = "Craft's image driver can't read SVGs, so {$asset->filename} was rendered through Craft's image transforms, but %s. Give ImageMagick its SVG coder, or have an image service that renders SVGs handle your transforms, or turn off Process SVGs.";
+
+        try {
+            // Upscaled, so small icons are drawn at $size, as they are locally, rather than at their own few pixels
+            $url = $asset->getUrl(['mode' => 'fit', 'width' => $size, 'height' => $size, 'format' => 'png', 'upscale' => true], true);
+        } catch (Throwable $e) {
+            // Craft's own transformer reads the SVG with the same image driver, so it fails here
+            throw new Exception(sprintf($error, "the transform failed: {$e->getMessage()}"), 0, $e);
+        }
+
+        if (!$url) {
+            throw new Exception(sprintf($error, "Craft gave no transform URL, e.g. as its transformSvgs setting is off or the volume has no public URLs"));
+        }
+
+        try {
+            $response = Craft::createGuzzleClient(['timeout' => 30])->get($this->resolveAssetUrl($asset, $url), ['sink' => $file]);
+        } catch (GuzzleException $e) {
+            throw new Exception(sprintf($error, "the transform couldn't be downloaded: {$e->getMessage()}"), 0, $e);
+        }
+
+        // PNG was asked for, but WebP and JPEG load just as well. Anything else, such as the SVG itself where the
+        // transforms don't convert SVGs, can't be loaded as a raster image.
+        $type = strtok($response->getHeaderLine('Content-Type'), ';');
+        if (!in_array($type, ['image/png', 'image/webp', 'image/jpeg'], true)) {
+            throw new Exception(sprintf($error, 'the transform returned ' . ($type ?: 'no content type') . ' rather than an image'));
         }
     }
 

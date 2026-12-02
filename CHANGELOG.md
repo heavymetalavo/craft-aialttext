@@ -1,5 +1,9 @@
 # Release Notes for AI Alt Text
 
+## Unreleased
+
+- Fixed SVGs being skipped where Craft's image driver can't read them, such as on Servd. When **Process SVGs** is on, they're now rendered through Craft's image transforms instead, which works with an image service that renders SVGs. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/images.md).
+
 ## 5.5.0 - 2026-11-28
 
 > {tip} Animated GIFs and WebPs are now sent as 3 frames by default, so each costs roughly 3 times as much as before. Set **Animation frames** to 1 to keep sending only the first frame.
