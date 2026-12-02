@@ -16,6 +16,7 @@ use GuzzleHttp\Exception\GuzzleException;
 use heavymetalavo\craftaialttext\AiAltText;
 use Imagine\Image\{Box, Point};
 use Imagick;
+use ImagickException;
 use ImagickPixel;
 use ImagickPixelException;
 use Throwable;
@@ -538,37 +539,71 @@ abstract class ApiService extends Component
 
         /** @var Raster $image */
         $image = $images->loadImage(ImageTransforms::getLocalImageSource($asset));
-        $layers = $image->getImagineImage()->layers();
-        $total = count($layers);
+        $imagine = $image->getImagineImage();
+        $total = count($imagine->layers());
 
         if ($count < 2 || $total < 2) {
-            $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-            $this->flattenTransparency($image);
-
-            return [$this->getJpgBase64($image, $asset)];
+            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
         }
 
-        // Later frames often hold only what changed since the one before, so each is drawn in full first
-        $layers->coalesce();
+        // Later frames often hold only what changed since the one before, so each is drawn in full first. Imagine's
+        // own coalesce() wraps every frame in a PHP object, which runs out of memory on a long or large animation, so
+        // Imagick is used directly and only the frames sent are copied out of the result.
+        $coalesced = null;
         $frames = [];
 
-        foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
-            // Craft's images can only be loaded from a file
-            $path = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
-            $layers->get($index)->save($path);
+        try {
+            // Only Imagick reads more than the first frame, so $imagine is its image here
+            $coalesced = $imagine->getImagick()->coalesceImages();
 
-            try {
-                $frame = $images->loadImage($path);
-                $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
-                // The first fill found is used for every frame, so the message sent names the fill all of them have
-                $this->flattenTransparency($frame, $this->transparencyFill);
-                $frames[] = $this->getJpgBase64($frame, $asset);
-            } finally {
-                FileHelper::unlink($path);
+            foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
+                // Craft's images can only be loaded from a file
+                $path = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
+
+                try {
+                    $coalesced->setIteratorIndex($index);
+                    $layer = $coalesced->getImage();
+                    $layer->setImageFormat('png');
+                    $layer->writeImage($path);
+                    $layer->clear();
+
+                    $frame = $images->loadImage($path);
+                    $frame->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+                    // The first fill found is used for every frame, so the message sent names the fill all of them have
+                    $this->flattenTransparency($frame, $this->transparencyFill);
+                    $frames[] = $this->getJpgBase64($frame, $asset);
+                } finally {
+                    FileHelper::unlink($path);
+                }
             }
+        } catch (ImagickException $e) {
+            // ImageMagick can run out of memory or disk on a very long or large animation. The first frame still
+            // describes it better than failing, so that's sent instead.
+            Craft::warning("Could not render the frames of {$asset->filename}, sending its first frame only: " . $e->getMessage(), __METHOD__);
+
+            return [$this->getFirstFrameBase64($image, $asset, $transformParams)];
+        } finally {
+            $coalesced?->clear();
         }
 
         return $frames;
+    }
+
+    /**
+     * Renders the first frame of an image as a JPG, scaled to fit $transformParams and with any transparent areas
+     * filled by flattenTransparency(), and returns it base64 encoded.
+     *
+     * @param Raster $image The loaded image
+     * @param Asset $asset The asset it was loaded from, which names the temporary file
+     * @param array $transformParams The transform params from getVisionTransformParams(), for the width and height
+     * @return string The base64 encoded JPG
+     */
+    private function getFirstFrameBase64(Raster $image, Asset $asset, array $transformParams): string
+    {
+        $image->disableAnimation()->scaleToFit($transformParams['width'] ?? null, $transformParams['height'] ?? null, false);
+        $this->flattenTransparency($image);
+
+        return $this->getJpgBase64($image, $asset);
     }
 
     /**
