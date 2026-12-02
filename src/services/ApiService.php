@@ -546,54 +546,48 @@ abstract class ApiService extends Component
 
         $source = ImageTransforms::getLocalImageSource($asset);
 
-        // Pinging reads the frame count and size without decoding any pixels
+        // Pinging reads each frame's size without decoding any pixels
         $probe = new Imagick();
 
         try {
             $probe->pingImage($source);
             $total = $probe->getNumberImages();
             $page = $probe->getImagePage();
-            $bytes = $total * ($page['width'] ?: $probe->getImageWidth()) * ($page['height'] ?: $probe->getImageHeight()) * 4;
+            // Each frame is held as stored, which for many animations is only the area that changed, then drawn onto
+            // a canvas the size of the first frame along with the copy that restores it, see savePngFrames()
+            $bytes = ($page['width'] ?: $probe->getImageWidth()) * ($page['height'] ?: $probe->getImageHeight()) * 4 * 2;
+
+            for ($i = 0; $i < $total; $i++) {
+                $probe->setIteratorIndex($i);
+                $bytes += $probe->getImageWidth() * $probe->getImageHeight() * 4;
+            }
         } finally {
             $probe->clear();
         }
 
-        // Every frame is held in full twice, once as read and once coalesced
         $budget = $this->getImageMemoryBudget();
 
-        if ($total < 2 || $bytes * 2 > $budget) {
+        if ($total < 2 || $bytes > $budget) {
             if ($total > 1) {
-                Craft::warning("The frames of {$asset->filename} would need about " . round($bytes * 2 / 1048576) . "MB, more than the " . round($budget / 1048576) . "MB available to ImageMagick, sending its first frame only.", __METHOD__);
+                Craft::warning("The frames of {$asset->filename} would need about " . round($bytes / 1048576) . "MB, more than the " . round($budget / 1048576) . "MB available to ImageMagick, sending its first frame only.", __METHOD__);
             }
 
             return [$this->getFirstFrameBase64($asset, $transformParams)];
         }
 
         $imagick = null;
-        $coalesced = null;
         $failed = false;
         $paths = [];
+
+        // Craft's images can only be loaded from a file
+        foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
+            $paths[$index] = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
+        }
 
         try {
             try {
                 $imagick = new Imagick($source);
-                // Later frames often hold only what changed since the one before, so each is drawn in full first.
-                // Imagine's own coalesce() wraps every frame in a PHP object, which runs out of memory on a long or
-                // large animation, so Imagick is used directly and only the frames sent are copied out of the result.
-                $coalesced = $imagick->coalesceImages();
-                $imagick->clear();
-
-                foreach (array_unique(array_map(fn(int $i) => (int)round($i * ($total - 1) / ($count - 1)), range(0, $count - 1))) as $index) {
-                    // Craft's images can only be loaded from a file
-                    $path = Craft::$app->getPath()->getTempPath() . DIRECTORY_SEPARATOR . FileHelper::uniqueName($asset->getFilename(false) . '.png');
-                    $paths[] = $path;
-
-                    $coalesced->setIteratorIndex($index);
-                    $layer = $coalesced->getImage();
-                    $layer->setImageFormat('png');
-                    $layer->writeImage($path);
-                    $layer->clear();
-                }
+                $this->savePngFrames($imagick, $paths);
             } catch (ImagickException $e) {
                 // ImageMagick can still run out of memory or disk. The first frame still describes the animation
                 // better than failing, so that's sent instead, once what's held is freed.
@@ -601,7 +595,6 @@ abstract class ApiService extends Component
                 $failed = true;
             } finally {
                 // Freed before anything is loaded below, as ImageMagick's limits cover everything held at once
-                $coalesced?->clear();
                 $imagick?->clear();
             }
 
@@ -624,6 +617,60 @@ abstract class ApiService extends Component
             foreach ($paths as $path) {
                 FileHelper::unlink($path);
             }
+        }
+    }
+
+    /**
+     * Saves frames of an animation as PNGs, each as the whole picture it shows at that point.
+     *
+     * Later frames of a GIF or WebP often hold only what changed since the one before, so each is drawn onto a canvas
+     * after the one before it, following how that frame says it should be cleared. This is what Imagick's
+     * coalesceImages() does, but that holds a full copy of every frame at once, which runs out of memory on a long or
+     * large animation. Here only the canvas is held, and a copy of it when a frame is to be restored.
+     *
+     * @param Imagick $animation The animation, with all of its frames read
+     * @param string[] $paths Where to save each frame wanted, by its index, in order
+     */
+    private function savePngFrames(Imagick $animation, array $paths): void
+    {
+        $page = $animation->getImagePage();
+        $canvas = new Imagick();
+        $canvas->newImage($page['width'] ?: $animation->getImageWidth(), $page['height'] ?: $animation->getImageHeight(), new ImagickPixel('transparent'), 'png');
+
+        $before = null;
+        $dispose = Imagick::DISPOSE_UNDEFINED;
+        $area = null;
+
+        try {
+            for ($i = 0; $i <= max(array_keys($paths)); $i++) {
+                $animation->setIteratorIndex($i);
+
+                // What the last frame said to do with its area before the next is drawn: clear it, or put back the
+                // canvas from before it was drawn
+                if ($dispose === Imagick::DISPOSE_BACKGROUND && $area !== null) {
+                    $clear = new Imagick();
+                    $clear->newImage($area['width'], $area['height'], new ImagickPixel('transparent'));
+                    $canvas->compositeImage($clear, Imagick::COMPOSITE_COPY, $area['x'], $area['y']);
+                    $clear->clear();
+                } elseif ($dispose === Imagick::DISPOSE_PREVIOUS && $before !== null) {
+                    $canvas->clear();
+                    $canvas = $before;
+                }
+
+                $dispose = $animation->getImageDispose();
+                $page = $animation->getImagePage();
+                $area = ['width' => $animation->getImageWidth(), 'height' => $animation->getImageHeight(), 'x' => $page['x'], 'y' => $page['y']];
+                $before = $dispose === Imagick::DISPOSE_PREVIOUS ? clone $canvas : null;
+
+                $canvas->compositeImage($animation, Imagick::COMPOSITE_OVER, $area['x'], $area['y']);
+
+                if (isset($paths[$i])) {
+                    $canvas->writeImage($paths[$i]);
+                }
+            }
+        } finally {
+            $canvas->clear();
+            $before?->clear();
         }
     }
 
