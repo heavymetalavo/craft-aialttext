@@ -553,13 +553,15 @@ abstract class ApiService extends Component
             $probe->pingImage($source);
             $total = $probe->getNumberImages();
             $page = $probe->getImagePage();
+            // ImageMagick holds each pixel as 4 channels of its quantum depth, so 8 bytes in the usual 16-bit build
+            $pixelBytes = 4 * Imagick::getQuantumDepth()['quantumDepthLong'] / 8;
             // Each frame is held as stored, which for many animations is only the area that changed, then drawn onto
             // a canvas the size of the first frame along with the copy that restores it, see savePngFrames()
-            $bytes = ($page['width'] ?: $probe->getImageWidth()) * ($page['height'] ?: $probe->getImageHeight()) * 4 * 2;
+            $bytes = ($page['width'] ?: $probe->getImageWidth()) * ($page['height'] ?: $probe->getImageHeight()) * $pixelBytes * 2;
 
             for ($i = 0; $i < $total; $i++) {
                 $probe->setIteratorIndex($i);
-                $bytes += $probe->getImageWidth() * $probe->getImageHeight() * 4;
+                $bytes += $probe->getImageWidth() * $probe->getImageHeight() * $pixelBytes;
             }
         } finally {
             $probe->clear();
