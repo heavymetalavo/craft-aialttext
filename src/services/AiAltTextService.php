@@ -753,8 +753,8 @@ class AiAltTextService extends Component
             // Register the JavaScript for the action
             $view->registerJsWithVars(fn($id, $assetId, $siteId, $altInputName) => <<<JS
 $('#' + $id).on('activate', (event) => {
-  // Craft moves the Actions dropdown outside the slideout in the DOM.
-  // Its button stays inside the slideout that opened it, even when slideouts are nested.
+  // Find the asset slideout through the button that opened the Actions dropdown.
+  // Craft moves the dropdown outside the slideout, so the menu item has no slideout ancestor.
   const menuTrigger = $(event.currentTarget).closest('.menu--disclosure').data('trigger')?.\$trigger;
   const slideout = menuTrigger?.closest('.slideout');
   // Show a loading spinner in the UI
