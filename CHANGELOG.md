@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Fixed generated alt text being overwritten when saving an asset slideout. **Generate AI Alt Text** now updates the **Alternative Text** field in place. ([#102](https://github.com/heavymetalavo/craft-aialttext/issues/102))
+- Fixed generated alt text being overwritten when saving an asset slideout. **Generate AI Alt Text** now updates the **Alternative Text** field in place.
+- Fixed stale asset slideouts overwriting alt text saved in the background. A conflicting save keeps your unsaved edits in the slideout and shows the current saved alt text in the error summary.
 
 ## 5.5.2 - 2026-12-02
 

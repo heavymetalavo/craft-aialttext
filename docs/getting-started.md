@@ -74,6 +74,7 @@ Example twig:
 
 ## 🛠️ Troubleshooting
 
+- If alt text changes in the background while an asset slideout is open, the plugin blocks a save that would overwrite it and keeps your unsaved edits in the slideout. The error summary shows the **Current saved alt text**. To keep that value, copy it into **Alternative Text** and save again. If the saved value was cleared and you want to keep it empty, clear the field and save again. To replace the saved alt text, first save your other changes with the current value, then reopen the asset and edit **Alternative Text**.
 - If the plugin returns errors about API authentication, verify your API key.
 - For "bad request" errors, ensure your selected model supports vision capabilities.
 - Alt text generation is processed through Craft's queue system for bulk operations, so check the queue if generation seems to be taking a long time.

@@ -8,6 +8,7 @@ use craft\web\Controller;
 use Exception;
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\jobs\GenerateAiAltTextForAssets;
+use heavymetalavo\craftaialttext\services\AssetAltTextEditor;
 use yii\web\{ForbiddenHttpException, Response};
 
 /**
@@ -69,8 +70,9 @@ class GenerateController extends Controller
             // results are saved to each site, so say so rather than imply it's all done.
             return $this->asJson([
                 'success' => true,
-                // Return the saved text so the open slideout can update its field before the editor saves.
+                // Send the new text and its version so the slideout recognises its own generation on the next save.
                 'altText' => $asset->alt,
+                'altTextVersion' => AssetAltTextEditor::version($asset->alt),
                 'message' => $service->queuesOtherSites()
                     ? Craft::t('ai-alt-text', 'Alt text generated. The other sites have been queued.')
                     : Craft::t('ai-alt-text', 'Alt text generated'),
