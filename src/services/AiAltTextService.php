@@ -751,8 +751,12 @@ class AiAltTextService extends Component
             ];
 
             // Register the JavaScript for the action
-            $view->registerJsWithVars(fn($id, $assetId, $siteId) => <<<JS
-$('#' + $id).on('activate', () => {
+            $view->registerJsWithVars(fn($id, $assetId, $siteId, $altInputName) => <<<JS
+$('#' + $id).on('activate', (event) => {
+  // Find the asset slideout through the button that opened the Actions dropdown.
+  // Craft moves the dropdown outside the slideout, so the menu item has no slideout ancestor.
+  const menuTrigger = $(event.currentTarget).closest('.menu--disclosure').data('trigger')?.\$trigger;
+  const slideout = menuTrigger?.closest('.slideout');
   // Show a loading spinner in the UI
   Craft.cp.displayNotice(Craft.t('ai-alt-text', 'Generating AI alt text...'));
   
@@ -765,16 +769,20 @@ $('#' + $id).on('activate', () => {
   })
   .then((response) => {
     if (response.data.success) {
-        Craft.cp.displayNotice(response.data.message);
-      
+      Craft.cp.displayNotice(response.data.message);
+
+      if (slideout?.length) {
+        slideout.find('textarea[name="' + $altInputName + '"]').val(response.data.altText).trigger('change');
+        Craft.cp.elementIndex?.updateElements();
+        return;
+      }
+
       // Refresh the elements in the current view if possible
       if (Craft.cp.elementIndex) {
         Craft.cp.elementIndex.updateElements();
         return;
       } 
       
-      // @todo find a way to update the visible content in the element editor
-
       // Refresh the single asset page, check if current url contains "assets/edit"
       if (window.location.href.includes("assets/edit")) {
         window.location.reload();
@@ -793,6 +801,8 @@ JS, [
                 $view->namespaceInputId($customActionId),
                 $asset->id,
                 $asset->siteId,
+                // Pass the textarea's rendered name (e.g. abc123[alt]) so the handler can find and update it.
+                $view->namespaceInputName('alt'),
             ]);
         }
     }
