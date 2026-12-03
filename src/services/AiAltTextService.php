@@ -753,7 +753,8 @@ class AiAltTextService extends Component
             // Register the JavaScript for the action
             $view->registerJsWithVars(fn($id, $assetId, $siteId, $altInputName) => <<<JS
 $('#' + $id).on('activate', (event) => {
-  // The disclosure menu can be moved outside the slideout, so scope the field to its trigger.
+  // Craft moves the Actions dropdown outside the slideout in the DOM.
+  // Its button stays inside the slideout that opened it, even when slideouts are nested.
   const menuTrigger = $(event.currentTarget).closest('.menu--disclosure').data('trigger')?.\$trigger;
   const slideout = menuTrigger?.closest('.slideout');
   // Show a loading spinner in the UI
@@ -800,6 +801,7 @@ JS, [
                 $view->namespaceInputId($customActionId),
                 $asset->id,
                 $asset->siteId,
+                // Craft prefixes the textarea name with the slideout's namespace, e.g. abc123[alt].
                 $view->namespaceInputName('alt'),
             ]);
         }
