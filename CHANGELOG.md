@@ -1,5 +1,9 @@
 # Release Notes for AI Alt Text
 
+## Unreleased
+
+- Fixed generated alt text being overwritten when saving an asset slideout. **Generate AI Alt Text** now updates the **Alternative Text** field in place and preserves other pending edits, including when the asset is opened from a nested entry slideout. ([#102](https://github.com/heavymetalavo/craft-aialttext/issues/102))
+
 ## 5.5.2 - 2026-12-02
 
 - Fixed large animated GIFs failing or hanging the queue by running out of memory. The frames sent are now read straight from the file, without loading the rest of the GIF into memory, so even a long or high-resolution one fits on a small server. A file that exceeds memory resources is sent as its first frame, with a warning in the log, rather than failing. See [Images](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/images.md).
