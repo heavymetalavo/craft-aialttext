@@ -69,6 +69,7 @@ class GenerateController extends Controller
             // results are saved to each site, so say so rather than imply it's all done.
             return $this->asJson([
                 'success' => true,
+                'altText' => $asset->alt,
                 'message' => $service->queuesOtherSites()
                     ? Craft::t('ai-alt-text', 'Alt text generated. The other sites have been queued.')
                     : Craft::t('ai-alt-text', 'Alt text generated'),
