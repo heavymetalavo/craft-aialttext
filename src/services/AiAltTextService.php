@@ -801,7 +801,7 @@ JS, [
                 $view->namespaceInputId($customActionId),
                 $asset->id,
                 $asset->siteId,
-                // Craft prefixes the textarea name with the slideout's namespace, e.g. abc123[alt].
+                // Pass the textarea's rendered name (e.g. abc123[alt]) so the handler can find and update it.
                 $view->namespaceInputName('alt'),
             ]);
         }
