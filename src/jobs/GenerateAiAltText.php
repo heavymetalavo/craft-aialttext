@@ -24,6 +24,7 @@ class GenerateAiAltText extends BaseJob
      */
     public array $sharedSiteIds = [];
 
+    /** @deprecated Retained for jobs serialised before the queue warning replaced the missing-only worker check. */
     public bool $missingOnly = false;
 
     /**
@@ -66,7 +67,8 @@ class GenerateAiAltText extends BaseJob
         }
 
         try {
-            $altText = $service->generateAltText($asset, $this->siteId, $this->sharedSiteIds, $this->missingOnly);
+            // Generates the alt text and saves the asset, or throws
+            $altText = $service->generateAltText($asset, $this->siteId, $this->sharedSiteIds);
         } catch (Throwable $e) {
             $rateLimit = RateLimitException::find($e);
 
@@ -83,7 +85,7 @@ class GenerateAiAltText extends BaseJob
             return;
         }
 
-        Craft::info("Resolved alt text for asset $this->assetId: " . $altText, __METHOD__);
+        Craft::info("Successfully generated alt text for asset $this->assetId: " . $altText, __METHOD__);
     }
 
     /**
@@ -98,7 +100,6 @@ class GenerateAiAltText extends BaseJob
             'siteId' => $this->siteId,
             'sharedSiteIds' => $this->sharedSiteIds,
             'rateLimitRetries' => $rateLimitRetries,
-            'missingOnly' => $this->missingOnly,
         ]));
     }
 

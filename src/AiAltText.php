@@ -120,7 +120,7 @@ class AiAltText extends Plugin
 
     private function attachEventHandlers(): void
     {
-        Event::on(ElementsController::class, ElementsController::EVENT_DEFINE_EDITOR_CONTENT, [AssetAltTextEditor::class, 'addVersionInput']);
+        Event::on(ElementsController::class, ElementsController::EVENT_DEFINE_EDITOR_CONTENT, [AssetAltTextEditor::class, 'prepareEditor']);
         Event::on(Asset::class, Element::EVENT_BEFORE_SAVE, [AssetAltTextEditor::class, 'guardSave']);
 
         // Register event handlers here ...

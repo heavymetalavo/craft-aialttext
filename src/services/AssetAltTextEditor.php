@@ -7,22 +7,45 @@ use craft\db\{Query, Table};
 use craft\elements\Asset;
 use craft\events\{DefineElementEditorHtmlEvent, ModelEvent};
 use craft\helpers\Html;
+use craft\web\CpScreenResponseBehavior;
+use heavymetalavo\craftaialttext\AiAltText;
 use yii\web\Response;
 
 class AssetAltTextEditor
 {
-    public static function addVersionInput(DefineElementEditorHtmlEvent $event): void
+    public static function prepareEditor(DefineElementEditorHtmlEvent $event): void
     {
         $asset = $event->element;
-        $containerId = Craft::$app->getRequest()->getHeaders()->get('X-Craft-Container-Id');
-        if (!$containerId || $event->static || !$asset instanceof Asset || !$asset->id || $asset->kind !== Asset::KIND_IMAGE) {
+        if ($event->static || !$asset instanceof Asset || !$asset->id || $asset->kind !== Asset::KIND_IMAGE) {
             return;
         }
 
-        // Record the value the editor saw so saving another field cannot restore stale alt text.
-        $event->html .= Html::hiddenInput('aiAltTextVersion', self::version($asset->alt), [
+        // Keep the original version when Craft redisplays submitted values after a failed save.
+        $request = Craft::$app->getRequest();
+        $submittedVersion = $request->getIsPost() ? $request->getBodyParam('aiAltTextVersion') : null;
+        $version = is_string($submittedVersion) ? $submittedVersion : self::version($asset->alt);
+        $event->html .= Html::hiddenInput('aiAltTextVersion', $version, [
             'data-ai-alt-text-version' => true,
         ]);
+
+        // Craft can add the slideout's namespace after rendering the field in this hook.
+        $inputName = Craft::$app->getView()->namespaceInputName('alt');
+        $event->html = preg_replace_callback(
+            '/<textarea\b[^>]*\sname="(?:alt|' . preg_quote(Html::encode($inputName), '/') . ')"[^>]*>.*?<\/textarea>/s',
+            static function(array $match) use ($asset): string {
+                if (!AiAltText::getInstance()->aiAltTextService->hasQueuedGeneration($asset)) {
+                    return $match[0];
+                }
+
+                $message = Craft::t('ai-alt-text', 'Alt text generation is queued or running for this site. It may replace alt text you save before it finishes.');
+                return $match[0] . Html::tag('p', Html::encode($message), [
+                    'class' => 'warning',
+                    'data-ai-alt-text-queued' => true,
+                ]);
+            },
+            $event->html,
+            1,
+        );
     }
 
     public static function guardSave(ModelEvent $event): void
@@ -30,7 +53,7 @@ class AssetAltTextEditor
         $asset = $event->sender;
         $request = Craft::$app->getRequest();
         if (!$event->isValid || !$asset->id || $asset->propagating || $request->getIsConsoleRequest() ||
-            !$request->getIsCpRequest() || !$request->getHeaders()->has('X-Craft-Namespace')) {
+            !$request->getIsCpRequest()) {
             return;
         }
 
@@ -63,26 +86,38 @@ class AssetAltTextEditor
         // Put the saved value below the summary's field link so it stays selectable and
         // keeps the asterisks and line breaks that inline field errors can lose.
         $response = Craft::$app->getResponse();
-        $response->on(Response::EVENT_BEFORE_SEND, static function() use ($response, $savedAltText) {
+        $response->on(Response::EVENT_BEFORE_SEND, static function() use ($response, $savedAltText): void {
             $summary = $response->data['errorSummary'] ?? null;
-            if ($response->statusCode !== 400 || !is_string($summary)) {
+            if ($response->statusCode === 400 && is_string($summary)) {
+                $response->data['errorSummary'] = self::withSavedAltText($summary, $savedAltText);
                 return;
             }
 
-            $summaryWarning = Html::encode(Craft::t('ai-alt-text', 'Alt text changed while this asset was open.'));
-            $label = Html::tag('strong', Html::encode(Craft::t('ai-alt-text', 'Current saved alt text')), [
-                'style' => ['display' => 'block'],
-            ]);
-            $savedText = Html::tag('span', Html::encode($savedAltText), [
-                'style' => ['display' => 'block', 'white-space' => 'pre-wrap', 'overflow-wrap' => 'anywhere'],
-            ]);
-            $response->data['errorSummary'] = preg_replace_callback(
-                '/(<a\b[^>]*\bdata-field-error-key="alt"[^>]*>).*?(<\/a>)/s',
-                static fn(array $match) => $match[1] . $summaryWarning . $match[2] . $label . $savedText,
-                $summary,
-                1,
-            );
+            // The full-page editor rerenders with the submitted model instead of returning JSON.
+            $screen = $response->getBehavior(CpScreenResponseBehavior::NAME);
+            if ($screen instanceof CpScreenResponseBehavior && $screen->errorSummary !== null) {
+                $summary = $screen->errorSummary;
+                $screen->errorSummary(static fn() => self::withSavedAltText(is_callable($summary) ? $summary() : $summary, $savedAltText));
+            }
         });
+    }
+
+    private static function withSavedAltText(string $summary, string $savedAltText): string
+    {
+        $summaryWarning = Html::encode(Craft::t('ai-alt-text', 'Alt text changed while this asset was open.'));
+        $label = Html::tag('strong', Html::encode(Craft::t('ai-alt-text', 'Current saved alt text')), [
+            'style' => ['display' => 'block'],
+        ]);
+        $savedText = Html::tag('span', Html::encode($savedAltText), [
+            'style' => ['display' => 'block', 'white-space' => 'pre-wrap', 'overflow-wrap' => 'anywhere'],
+        ]);
+
+        return preg_replace_callback(
+            '/(<a\b[^>]*\bdata-field-error-key="alt"[^>]*>).*?(<\/a>)/s',
+            static fn(array $match) => $match[1] . $summaryWarning . $match[2] . $label . $savedText,
+            $summary,
+            1,
+        );
     }
 
     public static function version(?string $altText): string
