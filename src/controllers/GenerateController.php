@@ -69,6 +69,8 @@ class GenerateController extends Controller
             // results are saved to each site, so say so rather than imply it's all done.
             return $this->asJson([
                 'success' => true,
+                // Return the saved text so the open slideout can update its field before the editor saves.
+                'altText' => $asset->alt,
                 'message' => $service->queuesOtherSites()
                     ? Craft::t('ai-alt-text', 'Alt text generated. The other sites have been queued.')
                     : Craft::t('ai-alt-text', 'Alt text generated'),
