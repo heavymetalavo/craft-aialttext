@@ -4,6 +4,7 @@ namespace heavymetalavo\craftaialttext;
 
 use Craft;
 use craft\base\{Element, Plugin};
+use craft\controllers\ElementsController;
 use craft\elements\Asset;
 use craft\events\{ModelEvent, RegisterElementActionsEvent, DefineMenuItemsEvent, RegisterComponentTypesEvent, RegisterCpAlertsEvent, RegisterUrlRulesEvent, ReplaceAssetEvent};
 use craft\helpers\{App, Cp, Html, UrlHelper};
@@ -11,6 +12,7 @@ use craft\services\{Assets, Utilities};
 use craft\web\{View, UrlManager};
 use heavymetalavo\craftaialttext\elements\actions\GenerateAiAltText;
 use heavymetalavo\craftaialttext\models\Settings;
+use heavymetalavo\craftaialttext\services\AssetAltTextEditor;
 use heavymetalavo\craftaialttext\services\{AiAltTextService, OpenAiService, AnthropicService, GoogleService, LangdockAnthropicService, LangdockOpenAiService, OpenRouterService, HuggingFaceService, CustomResponsesService, CustomMessagesService, CustomChatCompletionsService, CustomInteractionsService};
 use heavymetalavo\craftaialttext\utilities\AiAltTextUtility;
 use yii\base\Event;
@@ -118,6 +120,9 @@ class AiAltText extends Plugin
 
     private function attachEventHandlers(): void
     {
+        Event::on(ElementsController::class, ElementsController::EVENT_DEFINE_EDITOR_CONTENT, [AssetAltTextEditor::class, 'prepareEditor']);
+        Event::on(Asset::class, Element::EVENT_BEFORE_SAVE, [AssetAltTextEditor::class, 'guardSave']);
+
         // Register event handlers here ...
         // (see https://craftcms.com/docs/5.x/extend/events.html to get started)
         Event::on(

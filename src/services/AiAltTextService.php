@@ -11,11 +11,13 @@ use craft\enums\MenuItemType;
 use craft\events\DefineMenuItemsEvent;
 use craft\models\Volume;
 use craft\helpers\{App, ArrayHelper};
+use craft\queue\Queue;
 use Exception;
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\jobs\GenerateAiAltText as GenerateAiAltTextJob;
 use Imagick;
 use Throwable;
+use yii\base\InvalidArgumentException;
 use yii\base\InvalidConfigException;
 
 /**
@@ -168,24 +170,8 @@ class AiAltTextService extends Component
 
         $siteIds = $this->siteIdsBySharedAltText($asset)[$this->sharedAltTextKey($asset)];
 
-        if (!$includeExisting) {
-            $siteAssets = ArrayHelper::index(Asset::find()->id($asset->id)->siteId($siteIds)->all(), 'siteId');
-            // In site order, so the alt text copied is the first site's that has some
-            $existingAltText = ArrayHelper::firstValue(array_filter(array_map(fn(int $siteId) => $siteAssets[$siteId]->alt ?? null, $siteIds)));
-
-            if ($existingAltText !== null) {
-                foreach ($siteAssets as $siteAsset) {
-                    if (empty($siteAsset->alt)) {
-                        $siteAsset->alt = $existingAltText;
-
-                        if (!Craft::$app->elements->saveElement($siteAsset, true, false)) {
-                            throw new Exception("Failed to copy alt text for asset: {$siteAsset->filename} (site {$siteAsset->siteId})");
-                        }
-                    }
-                }
-
-                return 'copied';
-            }
+        if (!$includeExisting && $this->withAssetSaveLock($asset, fn() => $this->copyExistingAltText($asset, $siteIds))) {
+            return 'copied';
         }
 
         if ($allSites && $siteIds[0] !== $asset->siteId) {
@@ -194,6 +180,29 @@ class AiAltTextService extends Component
 
         // The caller has already chosen the sites, so skip the saveTranslatedResultsToEachSite fan-out
         return $this->createJob($asset, false, $asset->siteId, false, true, $existingJobs) ? 'queued' : 'skipped';
+    }
+
+    private function copyExistingAltText(Asset $asset, array $siteIds): bool
+    {
+        $siteAssets = ArrayHelper::index(Asset::find()->id($asset->id)->siteId($siteIds)->all(), 'siteId');
+        // Use site order so the same description wins if several sites already have different values.
+        $existingAltText = ArrayHelper::firstValue(array_filter(array_map(fn(int $siteId) => $siteAssets[$siteId]->alt ?? null, $siteIds)));
+
+        if ($existingAltText === null) {
+            return false;
+        }
+
+        foreach ($siteAssets as $siteAsset) {
+            if (empty($siteAsset->alt)) {
+                $siteAsset->alt = $existingAltText;
+
+                if (!Craft::$app->elements->saveElement($siteAsset, true, false)) {
+                    throw new Exception("Failed to copy alt text for asset: {$siteAsset->filename} (site {$siteAsset->siteId})");
+                }
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -463,6 +472,34 @@ class AiAltTextService extends Component
         ]) . $this->jobMarker($asset->id, $siteId, $multiSite);
     }
 
+    public function hasQueuedGeneration(Asset $asset): bool
+    {
+        $queue = Craft::$app->getQueue();
+        $assetMarker = " (ID: $asset->id.";
+
+        foreach ($queue->getJobInfo() as $info) {
+            if ($info['status'] === Queue::STATUS_FAILED || !str_contains($info['description'] ?? '', $assetMarker)) {
+                continue;
+            }
+
+            // The description only names the lead site. The job also lists the sites whose alt text it will update.
+            try {
+                $details = $queue->getJobDetails((string)$info['id']);
+            } catch (InvalidArgumentException) {
+                // A worker may have finished the job since the queue was listed.
+                continue;
+            }
+
+            $job = $details['job'] ?? null;
+            if ($details['status'] !== Queue::STATUS_FAILED && $job instanceof GenerateAiAltTextJob && $job->assetId === $asset->id &&
+                in_array($asset->siteId, [$job->siteId, ...$job->sharedSiteIds], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
      * Whether createJob() queues jobs for sites other than the one it was called for, so callers
      * that generate the current site inline can say the rest is still pending.
@@ -604,15 +641,10 @@ class AiAltTextService extends Component
     }
 
     /**
-     * Generates alt text for an asset using AI.
-     *
-     * This method:
-     * - Validates the asset
-     * - Generates alt text using the OpenAI service
-     * - Returns the generated alt text
+     * Generates alt text with the configured provider and saves it to the sites that share the value.
      *
      * @param Asset $asset The asset to generate alt text for
-     * @param int|null $siteId The site ID
+     * @param int|null $siteId Site whose language to use for generation, or the asset's site when null
      * @param int[] $sharedSiteIds Other sites that share the site's alt text, saved with the same result
      * @return string The generated alt text
      * @throws Exception If the asset is invalid or alt text generation fails
@@ -635,18 +667,29 @@ class AiAltTextService extends Component
             throw new Exception('Empty alt text generated for asset: ' . $asset->filename);
         }
 
+        $this->withAssetSaveLock($asset, fn() => $this->saveGeneratedAltText($asset, $altText, $sharedSiteIds));
+        return $altText;
+    }
+
+    private function saveGeneratedAltText(Asset $asset, string $altText, array $sharedSiteIds): void
+    {
         // The site and the sites sharing its alt text are saved in one transaction, so if any save
         // fails - a validation error, a beforeSave veto from another plugin, a DB problem - they all
         // keep their previous alt text, rather than some sites having the new value and some not.
         $transaction = Craft::$app->getDb()->beginTransaction();
 
         try {
-            $asset->alt = $altText;
+            // A provider request can outlast another editor's save. Reload so only the alt text is replaced.
+            $target = Asset::find()->id($asset->id)->siteId($asset->siteId)->one();
+            if (!$target) {
+                throw new Exception('Asset no longer exists on this site: ' . $asset->filename);
+            }
+            $target->alt = $altText;
 
             Craft::info("Saving AI alt text for asset {$asset->id}", __METHOD__);
 
             // Not propagated, so only the sites that share its alt text get it, saved below.
-            if (!Craft::$app->elements->saveElement($asset, true, false)) {
+            if (!Craft::$app->elements->saveElement($target, true, false)) {
                 throw new Exception('Failed to save alt text for asset: ' . $asset->filename);
             }
 
@@ -671,8 +714,28 @@ class AiAltTextService extends Component
             throw $e;
         }
 
+        $asset->alt = $altText;
         Craft::info('Successfully saved alt text for asset: ' . $asset->filename, __METHOD__);
-        return $altText;
+    }
+
+    private function withAssetSaveLock(Asset $asset, callable $write): mixed
+    {
+        // Share the editor's lock so the worker cannot write new alt text between the editor's conflict check and save.
+        $mutex = Craft::$app->getMutex();
+        $key = "element:$asset->id";
+        if ($mutex->isAcquired($key)) {
+            return $write();
+        }
+
+        if (!$mutex->acquire($key, 15)) {
+            throw new Exception("Could not acquire a lock to save alt text for asset {$asset->id}.");
+        }
+
+        try {
+            return $write();
+        } finally {
+            $mutex->release($key);
+        }
     }
 
     /**
@@ -753,14 +816,11 @@ class AiAltTextService extends Component
             // Register the JavaScript for the action
             $view->registerJsWithVars(fn($id, $assetId, $siteId, $altInputName) => <<<JS
 $('#' + $id).on('activate', (event) => {
-  // Find the asset slideout through the button that opened the Actions dropdown.
-  // Craft moves the dropdown outside the slideout, so the menu item has no slideout ancestor.
+  // Craft moves the dropdown outside the slideout. Follow its trigger to find the editor that opened it.
   const menuTrigger = $(event.currentTarget).closest('.menu--disclosure').data('trigger')?.\$trigger;
   const slideout = menuTrigger?.closest('.slideout');
-  // Show a loading spinner in the UI
   Craft.cp.displayNotice(Craft.t('ai-alt-text', 'Generating AI alt text...'));
   
-  // Make an AJAX request to your controller action
   Craft.sendActionRequest('POST', 'ai-alt-text/generate/single-asset', {
     data: {
       assetId: $assetId,
@@ -773,17 +833,17 @@ $('#' + $id).on('activate', (event) => {
 
       if (slideout?.length) {
         slideout.find('textarea[name="' + $altInputName + '"]').val(response.data.altText).trigger('change');
+        slideout.find('[data-ai-alt-text-version]').val(response.data.altTextVersion);
         Craft.cp.elementIndex?.updateElements();
         return;
       }
 
-      // Refresh the elements in the current view if possible
       if (Craft.cp.elementIndex) {
         Craft.cp.elementIndex.updateElements();
         return;
       } 
       
-      // Refresh the single asset page, check if current url contains "assets/edit"
+      // The standalone asset editor needs to reload to show the saved alt text.
       if (window.location.href.includes("assets/edit")) {
         window.location.reload();
       }
@@ -801,7 +861,7 @@ JS, [
                 $view->namespaceInputId($customActionId),
                 $asset->id,
                 $asset->siteId,
-                // Pass the textarea's rendered name (e.g. abc123[alt]) so the handler can find and update it.
+                // Craft prefixes the field name in the slideout, so the handler needs the rendered name.
                 $view->namespaceInputName('alt'),
             ]);
         }
