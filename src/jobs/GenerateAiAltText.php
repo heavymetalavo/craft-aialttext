@@ -66,7 +66,6 @@ class GenerateAiAltText extends BaseJob
         }
 
         try {
-            // Generates the alt text and saves the asset, or throws
             $altText = $service->generateAltText($asset, $this->siteId, $this->sharedSiteIds, $this->missingOnly);
         } catch (Throwable $e) {
             $rateLimit = RateLimitException::find($e);

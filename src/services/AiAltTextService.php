@@ -591,15 +591,22 @@ class AiAltTextService extends Component
     }
 
     /**
-     * Copies the first existing alt text in site order, or uses the generated fallback.
-     * Locks the stored values until the missing sites are saved to protect concurrent edits.
+     * Uses the first existing alt text in the supplied site order, or the generated fallback,
+     * to fill empty sites in the group.
      */
     private function fillMissingAltText(Asset $asset, array $siteIds, ?string $fallback = null): ?string
     {
-        return Craft::$app->getDb()->transaction(function() use ($asset, $siteIds, $fallback): ?string {
+        $db = Craft::$app->getDb();
+
+        return $this->withAssetSaveLock($asset, fn() => $db->transaction(function() use ($db, $asset, $siteIds, $fallback): ?string {
+            // Craft writes the element row before its alt text. Take those locks in the same
+            // order to avoid a deadlock with saves that do not use the control panel mutex.
+            $db->createCommand('SELECT [[id]] FROM ' . Table::ELEMENTS . ' WHERE [[id]] = :id FOR UPDATE', [
+                ':id' => $asset->id,
+            ])->queryScalar();
+
             $query = (new Query())->select(['siteId', 'alt'])->from(Table::ASSETS_SITES)
                 ->where(['assetId' => $asset->id, 'siteId' => $siteIds])->orderBy('siteId');
-            $db = Craft::$app->getDb();
             [$sql, $params] = $db->getQueryBuilder()->build($query);
             $rows = $db->createCommand($sql . ' FOR UPDATE', $params)->queryAll();
             $storedAlt = array_column($rows, 'alt', 'siteId');
@@ -629,14 +636,14 @@ class AiAltTextService extends Component
             }
 
             return $altText;
-        });
+        }));
     }
 
     /**
      * Generates alt text using the configured provider and saves it to the sites that share it.
      *
      * @param Asset $asset The asset to generate alt text for
-     * @param int|null $siteId The site ID
+     * @param int|null $siteId Site whose language to use for generation, or the asset's site when null
      * @param int[] $sharedSiteIds Other sites that share the site's alt text, saved with the same result
      * @param bool $missingOnly Whether to preserve existing alt text and copy it to missing sites
      * @return string The generated or existing alt text
@@ -662,7 +669,7 @@ class AiAltTextService extends Component
 
         $altText = $this->getProviderService()->generateAltText($asset, $siteId);
 
-        if ($altText === '') {
+        if (empty($altText)) {
             throw new Exception('Empty alt text generated for asset: ' . $asset->filename);
         }
 
@@ -670,6 +677,12 @@ class AiAltTextService extends Component
             return $this->fillMissingAltText($asset, $siteIds, $altText);
         }
 
+        $this->withAssetSaveLock($asset, fn() => $this->saveGeneratedAltText($asset, $altText, $sharedSiteIds));
+        return $altText;
+    }
+
+    private function saveGeneratedAltText(Asset $asset, string $altText, array $sharedSiteIds): void
+    {
         // The site and the sites sharing its alt text are saved in one transaction, so if any save
         // fails - a validation error, a beforeSave veto from another plugin, a DB problem - they all
         // keep their previous alt text, rather than some sites having the new value and some not.
@@ -707,7 +720,26 @@ class AiAltTextService extends Component
         }
 
         Craft::info('Successfully saved alt text for asset: ' . $asset->filename, __METHOD__);
-        return $altText;
+    }
+
+    private function withAssetSaveLock(Asset $asset, callable $write): mixed
+    {
+        // Share the editor's lock so the worker cannot write new alt text between the editor's conflict check and save.
+        $mutex = Craft::$app->getMutex();
+        $key = "element:$asset->id";
+        if ($mutex->isAcquired($key)) {
+            return $write();
+        }
+
+        if (!$mutex->acquire($key, 15)) {
+            throw new Exception("Could not acquire a lock to save alt text for asset {$asset->id}.");
+        }
+
+        try {
+            return $write();
+        } finally {
+            $mutex->release($key);
+        }
     }
 
     /**
@@ -788,14 +820,11 @@ class AiAltTextService extends Component
             // Register the JavaScript for the action
             $view->registerJsWithVars(fn($id, $assetId, $siteId, $altInputName) => <<<JS
 $('#' + $id).on('activate', (event) => {
-  // Find the asset slideout through the button that opened the Actions dropdown.
-  // Craft moves the dropdown outside the slideout, so the menu item has no slideout ancestor.
+  // Craft moves the dropdown outside the slideout. Follow its trigger to find the editor that opened it.
   const menuTrigger = $(event.currentTarget).closest('.menu--disclosure').data('trigger')?.\$trigger;
   const slideout = menuTrigger?.closest('.slideout');
-  // Show a loading spinner in the UI
   Craft.cp.displayNotice(Craft.t('ai-alt-text', 'Generating AI alt text...'));
   
-  // Make an AJAX request to your controller action
   Craft.sendActionRequest('POST', 'ai-alt-text/generate/single-asset', {
     data: {
       assetId: $assetId,
@@ -808,17 +837,17 @@ $('#' + $id).on('activate', (event) => {
 
       if (slideout?.length) {
         slideout.find('textarea[name="' + $altInputName + '"]').val(response.data.altText).trigger('change');
+        slideout.find('[data-ai-alt-text-version]').val(response.data.altTextVersion);
         Craft.cp.elementIndex?.updateElements();
         return;
       }
 
-      // Refresh the elements in the current view if possible
       if (Craft.cp.elementIndex) {
         Craft.cp.elementIndex.updateElements();
         return;
       } 
       
-      // Refresh the single asset page, check if current url contains "assets/edit"
+      // The standalone asset editor needs to reload to show the saved alt text.
       if (window.location.href.includes("assets/edit")) {
         window.location.reload();
       }
@@ -836,7 +865,7 @@ JS, [
                 $view->namespaceInputId($customActionId),
                 $asset->id,
                 $asset->siteId,
-                // Pass the textarea's rendered name (e.g. abc123[alt]) so the handler can find and update it.
+                // Craft prefixes the field name in the slideout, so the handler needs the rendered name.
                 $view->namespaceInputName('alt'),
             ]);
         }
