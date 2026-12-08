@@ -643,15 +643,11 @@ class AiAltTextService extends Component
     }
 
     /**
-     * Generates alt text for an asset using AI.
-     *
-     * This method:
-     * - Validates the asset
-     * - Generates alt text using the OpenAI service
-     * - Returns the generated alt text
+     * Generates alt text for an asset with the configured provider and saves it to the asset's site and the
+     * sites that share its alt text. The asset is reloaded before saving, so only its alt text is replaced.
      *
      * @param Asset $asset The asset to generate alt text for
-     * @param int|null $siteId The site ID
+     * @param int|null $siteId The site whose language the alt text is written in, or the asset's site when null
      * @param int[] $sharedSiteIds Other sites that share the site's alt text, saved with the same result
      * @return string The generated alt text
      * @throws Exception If the asset is invalid or alt text generation fails

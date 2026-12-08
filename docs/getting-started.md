@@ -74,7 +74,7 @@ Example twig:
 
 ## 🛠️ Troubleshooting
 
-- If a generation job for the current site is pending when you open the asset page or slideout, a warning appears beside **Alternative Text**. You can still save your edits. The job may replace alt text saved before it finishes.
+- If a queued or running generation job will save to the site you're editing, a warning appears beside **Alternative Text** on the asset page and in the slideout. You can still save your edits, but the job may replace alt text saved before it finishes.
 - If the plugin returns errors about API authentication, verify your API key.
 - For "bad request" errors, ensure your selected model supports vision capabilities.
 - Alt text generation is processed through Craft's queue system for bulk operations, so check the queue if generation seems to be taking a long time.
