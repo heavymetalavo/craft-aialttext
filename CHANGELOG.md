@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- Fixed generated alt text being overwritten when saving an asset slideout. **Generate AI Alt Text** now updates the **Alternative Text** field in place.
 - Added a warning beside **Alternative Text** on the asset page and in the slideout when a queued or running generation job will replace that site's alt text.
-- Fixed generation undoing changes to an asset's other fields that were saved while it was running.
+- Fixed generated alt text being overwritten when saving an asset slideout. **Generate AI Alt Text** now updates the **Alternative Text** field in place.
+- Fixed alt text generation reverting an asset's other fields when they were saved in the few seconds it was running.
 
 ## 5.5.2 - 2026-12-02
 
