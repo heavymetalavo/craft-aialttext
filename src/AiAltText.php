@@ -121,7 +121,6 @@ class AiAltText extends Plugin
     private function attachEventHandlers(): void
     {
         Event::on(ElementsController::class, ElementsController::EVENT_DEFINE_EDITOR_CONTENT, [AssetAltTextEditor::class, 'prepareEditor']);
-        Event::on(Asset::class, Element::EVENT_BEFORE_SAVE, [AssetAltTextEditor::class, 'guardSave']);
 
         // Register event handlers here ...
         // (see https://craftcms.com/docs/5.x/extend/events.html to get started)

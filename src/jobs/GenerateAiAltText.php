@@ -24,9 +24,6 @@ class GenerateAiAltText extends BaseJob
      */
     public array $sharedSiteIds = [];
 
-    /** @deprecated Retained for jobs serialised before the queue warning replaced the missing-only worker check. */
-    public bool $missingOnly = false;
-
     /**
      * @var int How many times this asset's job has been put back in the queue after hitting a rate limit
      */
