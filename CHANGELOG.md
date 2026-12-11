@@ -1,6 +1,6 @@
 # Release Notes for AI Alt Text
 
-## Unreleased
+## 5.5.3 - 2026-12-11
 
 - Added a warning beside the **Alternative Text** field on the asset page and in the slideout when a queued or running generation job will overwrite its value for that site.
 - Fixed generated alt text being overwritten when saving an asset slideout. **Generate AI Alt Text** now updates the **Alternative Text** field in place.
