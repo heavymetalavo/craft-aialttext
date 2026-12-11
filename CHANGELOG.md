@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added a warning beside the **Alternative Text** field on the asset page and in the slideout when a queued or running generation job will overwrite its value for that site. **Generate missing** checks for missing alt text when it queues an asset, so alt text added before the job runs is replaced. See [Console commands](https://github.com/heavymetalavo/craft-aialttext/blob/5.x/docs/console-commands.md).
+- Added a warning beside the **Alternative Text** field on the asset page and in the slideout when a queued or running generation job will overwrite its value for that site.
 - Fixed generated alt text being overwritten when saving an asset slideout. **Generate AI Alt Text** now updates the **Alternative Text** field in place.
 - Fixed alt text generation reverting an asset's other fields when they were saved while it was running.
 
