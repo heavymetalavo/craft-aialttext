@@ -29,7 +29,7 @@ class AssetAltTextEditor
                     return $match[0];
                 }
 
-                $message = Craft::t('ai-alt-text', 'Alt text generation is queued or running for this site. It may replace alt text you save before it finishes.');
+                $message = Craft::t('ai-alt-text', 'Alt text generation is queued or running for this asset on this site. Any alt text you save before it finishes will be overwritten.');
                 return $match[0] . Html::tag('p', Html::encode($message), [
                     'class' => 'warning',
                     'data-ai-alt-text-queued' => true,
