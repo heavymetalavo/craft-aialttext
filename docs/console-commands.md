@@ -4,7 +4,7 @@
 
 **Important**: `missing`, `all` and `some` create **queue** jobs which when run will generate the alt text, while `single` generates straight away (queueing the other sites when **Save translated results for each site** is enabled). By default, `stats`, `missing`, `all` and `some` process **all sites** unless `--site-id` is specified, while `single` generates for the primary site and the sites that share its alt text. Sites that share alt text under the volume's **Alternative Text Translation Method** (on a Not translatable volume, every site) are handled once: `missing` copies alt text one of them already has to the others, and otherwise one job generates it for all of them. Assets excluded by the **Excluded volumes** and **Excluded paths** settings are skipped by all of them, `single` included.
 
-The `missing` command checks for missing alt text when it queues an asset, not when the job runs, so a queued job will replace alt text saved before it finishes. While a queued or running job will save to a site, the asset page and slideout show a warning beside **Alternative Text** for that site.
+The `missing` command checks each asset for missing alt text when it queues it, not when its job runs. If someone adds alt text to the asset in the meantime, the job replaces it when it runs. While a queued or running job will save to a site, the asset page and slideout show a warning about this value being overwritten beside the **Alternative Text** field for that site.
 
 ## Available Commands
 
