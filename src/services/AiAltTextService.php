@@ -11,11 +11,13 @@ use craft\enums\MenuItemType;
 use craft\events\DefineMenuItemsEvent;
 use craft\models\Volume;
 use craft\helpers\{App, ArrayHelper};
+use craft\queue\Queue;
 use Exception;
 use heavymetalavo\craftaialttext\AiAltText;
 use heavymetalavo\craftaialttext\jobs\GenerateAiAltText as GenerateAiAltTextJob;
 use Imagick;
 use Throwable;
+use yii\base\InvalidArgumentException;
 use yii\base\InvalidConfigException;
 
 /**
@@ -464,6 +466,43 @@ class AiAltTextService extends Component
     }
 
     /**
+     * Whether an unfailed generation job, queued or running, will save alt text to the asset's site.
+     */
+    public function hasQueuedGeneration(Asset $asset): bool
+    {
+        $queue = Craft::$app->getQueue();
+
+        // Only Craft's database queue can be searched without listing every job
+        if (!$queue instanceof Queue) {
+            return false;
+        }
+
+        $jobIds = (new Query())
+            ->select(['id'])
+            ->from($queue->tableName)
+            ->where(['fail' => false])
+            ->andWhere(['like', 'description', " (ID: $asset->id."])
+            ->column($queue->db);
+
+        foreach ($jobIds as $jobId) {
+            // The description only names the lead site. The job also lists the sites whose alt text it will update.
+            try {
+                $job = $queue->getJobDetails((string)$jobId)['job'] ?? null;
+            } catch (InvalidArgumentException) {
+                // A worker may have finished the job since it was found
+                continue;
+            }
+
+            if ($job instanceof GenerateAiAltTextJob && $job->assetId === $asset->id &&
+                in_array($asset->siteId, [$job->siteId, ...$job->sharedSiteIds], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Whether createJob() queues jobs for sites other than the one it was called for, so callers
      * that generate the current site inline can say the rest is still pending.
      */
@@ -604,15 +643,11 @@ class AiAltTextService extends Component
     }
 
     /**
-     * Generates alt text for an asset using AI.
-     *
-     * This method:
-     * - Validates the asset
-     * - Generates alt text using the OpenAI service
-     * - Returns the generated alt text
+     * Generates alt text for an asset with the configured provider and saves it to the asset's site and the
+     * sites that share its alt text. The asset is reloaded before saving, so only its alt text is replaced.
      *
      * @param Asset $asset The asset to generate alt text for
-     * @param int|null $siteId The site ID
+     * @param int|null $siteId The site whose language the alt text is written in, or the asset's site when null
      * @param int[] $sharedSiteIds Other sites that share the site's alt text, saved with the same result
      * @return string The generated alt text
      * @throws Exception If the asset is invalid or alt text generation fails
@@ -641,12 +676,17 @@ class AiAltTextService extends Component
         $transaction = Craft::$app->getDb()->beginTransaction();
 
         try {
-            $asset->alt = $altText;
+            // The provider request can outlast an editor's save, so reload rather than write back stale field values
+            $target = Asset::find()->id($asset->id)->siteId($asset->siteId)->one();
+            if (!$target) {
+                throw new Exception('Asset no longer exists on this site: ' . $asset->filename);
+            }
+            $target->alt = $altText;
 
             Craft::info("Saving AI alt text for asset {$asset->id}", __METHOD__);
 
             // Not propagated, so only the sites that share its alt text get it, saved below.
-            if (!Craft::$app->elements->saveElement($asset, true, false)) {
+            if (!Craft::$app->elements->saveElement($target, true, false)) {
                 throw new Exception('Failed to save alt text for asset: ' . $asset->filename);
             }
 
@@ -671,6 +711,7 @@ class AiAltTextService extends Component
             throw $e;
         }
 
+        $asset->alt = $altText;
         Craft::info('Successfully saved alt text for asset: ' . $asset->filename, __METHOD__);
         return $altText;
     }
